@@ -1,5 +1,5 @@
-api-url: "https://your-volexmc-store-url"
-plugin-api-key: "REPLACE_WITH_KEY_FROM_ADMIN_PANEL"
+api-url: "https://skyhost.indevs.in"
+plugin-api-key: "sb_ecbcc1750610e1341a48a778b9a383f9"
 poll-interval-seconds: 15
 server-name: "VOLEXMC"
 require-player-online: false
