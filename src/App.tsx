@@ -1,6 +1,8 @@
+
 import React from 'react';
 import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { motion } from 'motion/react';
+
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { StoreProvider, useStore } from './context/StoreContext';
 import { ToastProvider } from './components/ToastProvider';
@@ -11,8 +13,10 @@ import { Footer } from './components/Footer';
 import { CartDrawer } from './components/CartDrawer';
 import { ProductDetailModal } from './components/ProductDetailModal';
 import { PurchaseModal } from './components/PurchaseModal';
+
 import { HomePage } from './pages/HomePage';
 import { StorePage } from './pages/StorePage';
+import { ProductDetailPage } from './pages/ProductDetailPage';
 import { WikiPage } from './pages/WikiPage';
 import { StaffPage } from './pages/StaffPage';
 import { RulesPage } from './pages/RulesPage';
@@ -22,7 +26,12 @@ import { AuthCallbackPage } from './pages/AuthCallbackPage';
 import { DashboardPage, OrderHistoryPage } from './pages/AccountPages';
 import { AdminLoginPage } from './pages/AdminLoginPage';
 import { AdminDashboard } from './pages/AdminDashboard';
-import { AdminLoginRoute, AdminRoute, ProtectedRoute } from './components/RouteGuards';
+
+import {
+  AdminLoginRoute,
+  AdminRoute,
+  ProtectedRoute
+} from './components/RouteGuards';
 
 function AnimatedRouteShell() {
   const location = useLocation();
@@ -37,15 +46,43 @@ function AnimatedRouteShell() {
     >
       <Routes location={location}>
         <Route path="/" element={<HomePage />} />
+
+        {/* Store listing */}
         <Route path="/store" element={<StorePage />} />
+
+        {/* FIX: Dynamic product detail route */}
+        <Route
+          path="/store/:productId"
+          element={<ProductDetailPage />}
+        />
+
         <Route path="/wiki" element={<WikiPage />} />
         <Route path="/staff" element={<StaffPage />} />
         <Route path="/rules" element={<RulesPage />} />
         <Route path="/support" element={<SupportPage />} />
-        <Route path="/login" element={<AuthPage mode="login" />} />
-        <Route path="/register" element={<AuthPage mode="register" />} />
-        <Route path="/auth/callback" element={<AuthCallbackPage />} />
-        <Route path="/auth/callback/" element={<AuthCallbackPage />} />
+
+        {/* Authentication */}
+        <Route
+          path="/login"
+          element={<AuthPage mode="login" />}
+        />
+
+        <Route
+          path="/register"
+          element={<AuthPage mode="register" />}
+        />
+
+        <Route
+          path="/auth/callback"
+          element={<AuthCallbackPage />}
+        />
+
+        <Route
+          path="/auth/callback/"
+          element={<AuthCallbackPage />}
+        />
+
+        {/* Protected account pages */}
         <Route
           path="/dashboard"
           element={
@@ -54,6 +91,7 @@ function AnimatedRouteShell() {
             </ProtectedRoute>
           }
         />
+
         <Route
           path="/orders"
           element={
@@ -62,6 +100,8 @@ function AnimatedRouteShell() {
             </ProtectedRoute>
           }
         />
+
+        {/* Admin routes */}
         <Route
           path="/admin/login"
           element={
@@ -70,6 +110,7 @@ function AnimatedRouteShell() {
             </AdminLoginRoute>
           }
         />
+
         <Route
           path="/admin"
           element={
@@ -86,9 +127,13 @@ function AnimatedRouteShell() {
 function ThemedAppShell() {
   const { publishedWebsite } = useStore();
   const location = useLocation();
-  const isAdminPanelRoute = location.pathname.startsWith('/admin') && location.pathname !== '/admin/login';
+
+  const isAdminPanelRoute =
+    location.pathname.startsWith('/admin') &&
+    location.pathname !== '/admin/login';
 
   const theme = publishedWebsite.theme;
+
   const themeStyle = isAdminPanelRoute
     ? undefined
     : ({
@@ -97,29 +142,40 @@ function ThemedAppShell() {
         '--volex-secondary': theme.secondaryColor,
         '--volex-btn': theme.buttonColor,
         '--volex-border': theme.borderColor,
-        '--volex-glow': String((theme.glowIntensity ?? 75) / 100),
-        '--font-display': "'Monocraft', 'JetBrains Mono', ui-monospace, monospace",
-        '--font-body': "'Monocraft', 'JetBrains Mono', ui-monospace, monospace",
+        '--volex-glow': String(
+          (theme.glowIntensity ?? 75) / 100
+        ),
+        '--font-display':
+          "'Monocraft', 'JetBrains Mono', ui-monospace, monospace",
+        '--font-body':
+          "'Monocraft', 'JetBrains Mono', ui-monospace, monospace",
         backgroundColor: theme.backgroundColor,
       } as React.CSSProperties);
 
-  const storeBg = !isAdminPanelRoute ? publishedWebsite.backgrounds?.storeBgUrl : '';
+  const storeBg = !isAdminPanelRoute
+    ? publishedWebsite.backgrounds?.storeBgUrl
+    : '';
 
   return (
     <div
       style={themeStyle}
       className={`min-h-screen flex flex-col bg-[#060714] text-slate-100 relative ${
-        !isAdminPanelRoute && !theme.animationsEnabled ? 'volex-no-animations' : ''
+        !isAdminPanelRoute && !theme.animationsEnabled
+          ? 'volex-no-animations'
+          : ''
       }`}
     >
       {storeBg ? (
         <div
           className="fixed inset-0 pointer-events-none opacity-15 bg-cover bg-center"
-          style={{ backgroundImage: `url(${storeBg})` }}
+          style={{
+            backgroundImage: `url(${storeBg})`,
+          }}
           aria-hidden="true"
         />
       ) : null}
-      {/* Subtle ambient royal-violet atmosphere */}
+
+      {/* Ambient background */}
       <div
         className="fixed inset-0 pointer-events-none"
         style={{
@@ -129,11 +185,15 @@ function ThemedAppShell() {
         }}
         aria-hidden="true"
       />
+
       <div className="relative z-10 flex-1 flex flex-col">
         {!isAdminPanelRoute && <Navbar />}
+
         <AnimatedRouteShell />
+
         {!isAdminPanelRoute && <Footer />}
       </div>
+
       <CartDrawer />
       <ProductDetailModal />
       <PurchaseModal />
@@ -156,4 +216,3 @@ export default function App() {
     </ErrorBoundary>
   );
 }
-
