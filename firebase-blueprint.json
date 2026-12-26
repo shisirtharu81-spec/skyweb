@@ -1,0 +1,516 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized administrator record granting store management permissions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered VOLEXMC store user profile including linked Minecraft username and account status.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "minecraftUsername": { "type": "string", "maxLength": 32 },
+        "photoURL": { "type": "string", "maxLength": 500 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "status": { "type": "string", "enum": ["Active", "Suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "WishlistItem": {
+      "title": "WishlistItem",
+      "description": "Saved product in a player's personal wishlist.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "createdAt"]
+    },
+    "PlayerNotification": {
+      "title": "PlayerNotification",
+      "description": "In-app notification delivered to a specific player account.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "category": { "type": "string", "enum": ["purchase", "payment", "delivery", "announcement", "support", "offer"] },
+        "read": { "type": "boolean" },
+        "linkUrl": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "title", "message", "category", "read", "createdAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Store product category displayed in the left sidebar and catalog filters.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-z0-9\\-]+$" },
+        "icon": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "sortOrder": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "name", "slug", "icon", "sortOrder", "active"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Store product (Rank, Key, Crate, Pet, Cosmetic, Economy, Other) editable by admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "perks": { "type": "array" },
+        "priceInr": { "type": "number" },
+        "priceNpr": { "type": "number" },
+        "imageUrl": { "type": "string", "minLength": 1, "maxLength": 400000 },
+        "accentColor": { "type": "string", "enum": ["gold", "cyan", "purple", "pink"] },
+        "badge": { "type": "string", "enum": ["Popular", "Limited", "Best Value", ""] },
+        "featured": { "type": "boolean" },
+        "featuredOrder": { "type": "number" },
+        "active": { "type": "boolean" },
+        "stock": { "type": ["number", "null"] },
+        "limitedOfferEndsAt": { "type": "string", "maxLength": 64 },
+        "popular": { "type": "boolean" },
+        "compareSpecs": { "type": "object" },
+        "deliveryCommands": { "type": "array" },
+        "tags": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "category", "description", "priceInr", "imageUrl", "accentColor", "featured", "featuredOrder", "active", "updatedAt"]
+    },
+    "PaymentMethod": {
+      "title": "PaymentMethod",
+      "description": "Configured payment method and optional manual QR checkout details.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "type": { "type": "string", "enum": ["qr", "gateway", "manual"] },
+        "enabled": { "type": "boolean" },
+        "instructions": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "qrImageUrl": { "type": "string", "maxLength": 400000 },
+        "accountLabel": { "type": "string", "maxLength": 80 },
+        "accountValue": { "type": "string", "maxLength": 120 },
+        "sortOrder": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "type", "enabled", "instructions", "sortOrder", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Store purchase order with uploaded payment proof, promo metadata, and manual admin verification status.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerEmail": { "type": "string", "format": "email", "maxLength": 200 },
+        "minecraftUsername": { "type": "string", "minLength": 3, "maxLength": 16, "pattern": "^[a-zA-Z0-9_]{3,16}$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "productImage": { "type": "string", "maxLength": 400000 },
+        "items": { "type": "array" },
+        "amountInr": { "type": "number" },
+        "amountNpr": { "type": "number" },
+        "subtotalInr": { "type": "number" },
+        "couponCode": { "type": "string", "maxLength": 40 },
+        "discountInr": { "type": "number" },
+        "currencyDisplayed": { "type": "string", "enum": ["INR", "NPR"] },
+        "paymentMethodId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "paymentMethodName": { "type": "string", "minLength": 1, "maxLength": 50 },
+        "paymentProofUrl": { "type": "string", "minLength": 1, "maxLength": 500000 },
+        "transactionRef": { "type": "string", "maxLength": 100 },
+        "transaction_id": { "type": "string", "maxLength": 100 },
+        "commands": { "type": "array" },
+        "status": { "type": "string", "enum": ["AWAITING_VERIFICATION", "Pending", "Under Review", "Approved", "Rejected", "REJECTED", "Delivered"] },
+        "refundStatus": { "type": "string", "enum": ["None", "Requested", "Approved", "Rejected"] },
+        "refundReason": { "type": "string", "maxLength": 500 },
+        "deliveryStatus": { "type": "string", "enum": ["Queued", "Processing", "Delivered", "Failed"] },
+        "rejectionReason": { "type": "string", "maxLength": 400 },
+        "adminNotes": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "minecraftUsername", "productId", "productName", "amountInr", "paymentMethodId", "paymentMethodName", "paymentProofUrl", "status", "createdAt", "updatedAt"]
+    },
+    "RefundRequest": {
+      "title": "RefundRequest",
+      "description": "Player-submitted refund request tied to an existing order owned by that player.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "minecraftUsername": { "type": "string", "minLength": 3, "maxLength": 16, "pattern": "^[a-zA-Z0-9_]{3,16}$" },
+        "amountInr": { "type": "number" },
+        "reason": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "status": { "type": "string", "enum": ["Requested", "Approved", "Rejected"] },
+        "adminNote": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderId", "userId", "minecraftUsername", "amountInr", "reason", "status", "createdAt", "updatedAt"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "Admin-managed promo code discount rule.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 200 },
+        "discountType": { "type": "string", "enum": ["percent", "fixed"] },
+        "discountValue": { "type": "number" },
+        "minOrderInr": { "type": "number" },
+        "maxDiscountInr": { "type": "number" },
+        "maxUses": { "type": "number" },
+        "usedCount": { "type": "number" },
+        "expiresAt": { "type": "string", "maxLength": 64 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "code", "description", "discountType", "discountValue", "minOrderInr", "maxUses", "usedCount", "active", "updatedAt"]
+    },
+    "SiteConfig": {
+      "title": "SiteConfig",
+      "description": "Global server and homepage configuration editable in the admin dashboard.",
+      "type": "object",
+      "properties": {
+        "serverIp": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "minecraftVersion": { "type": "string", "minLength": 1, "maxLength": 30 },
+        "discordUrl": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "heroEyebrow": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "heroTitle": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "heroSubtitle": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "heroDescription": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "heroCtaText": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "heroImageUrl": { "type": "string", "minLength": 1, "maxLength": 400000 },
+        "announcementBanner": { "type": "string", "maxLength": 200 },
+        "announcementEnabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["serverIp", "minecraftVersion", "discordUrl", "heroEyebrow", "heroTitle", "heroSubtitle", "heroDescription", "heroCtaText", "heroImageUrl", "announcementEnabled", "updatedAt"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Runtime currency conversion, maintenance banner, community goal, and fulfillment defaults.",
+      "type": "object",
+      "properties": {
+        "nprPerInrRate": { "type": "number" },
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string", "maxLength": 300 },
+        "communityGoalLabel": { "type": "string", "maxLength": 120 },
+        "communityGoalPercent": { "type": "number" },
+        "autoQueueOnApprove": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["nprPerInrRate", "maintenanceMode", "maintenanceMessage", "communityGoalLabel", "communityGoalPercent", "autoQueueOnApprove", "updatedAt"]
+    },
+    "WebsiteConfigDoc": {
+      "title": "WebsiteConfigDoc",
+      "description": "Website editor configuration snapshots (published, draft, and version entries).",
+      "type": "object",
+      "properties": {
+        "brandName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "brandSubtitle": { "type": "string", "maxLength": 80 },
+        "brandLogoUrl": { "type": "string", "maxLength": 400000 },
+        "heroEyebrow": { "type": "string", "maxLength": 80 },
+        "heroTitle": { "type": "string", "maxLength": 80 },
+        "heroSubtitle": { "type": "string", "maxLength": 100 },
+        "heroDescription": { "type": "string", "maxLength": 240 },
+        "heroCtaText": { "type": "string", "maxLength": 50 },
+        "heroCtaUrl": { "type": "string", "maxLength": 200 },
+        "heroImageUrl": { "type": "string", "maxLength": 400000 },
+        "heroCharacterUrl": { "type": "string", "maxLength": 400000 },
+        "featuredSectionHeading": { "type": "string", "maxLength": 100 },
+        "promoBannerText": { "type": "string", "maxLength": 240 },
+        "promoBannerEnabled": { "type": "boolean" },
+        "announcementBanner": { "type": "string", "maxLength": 240 },
+        "announcementEnabled": { "type": "boolean" },
+        "navLinks": { "type": "array" },
+        "theme": { "type": "object" },
+        "backgrounds": { "type": "object" },
+        "sections": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["brandName", "theme", "sections", "navLinks", "updatedAt"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "Server announcement or patch notes article managed by admins.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "tag": { "type": "string", "enum": ["Update", "Maintenance", "Promotion", "Community"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 260 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 6000 },
+        "imageUrl": { "type": "string", "maxLength": 400000 },
+        "pinned": { "type": "boolean" },
+        "published": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "tag", "summary", "content", "pinned", "published", "createdAt", "updatedAt"]
+    },
+    "ServerEvent": {
+      "title": "ServerEvent",
+      "description": "Scheduled server event shown on the homepage and community sections.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["Tournament", "Boss Raid", "Double XP", "Seasonal"] },
+        "startsAt": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "endsAt": { "type": "string", "maxLength": 64 },
+        "rewardSummary": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "bannerUrl": { "type": "string", "maxLength": 400000 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "startsAt", "rewardSummary", "description", "active", "updatedAt"]
+    },
+    "StaffMember": {
+      "title": "StaffMember",
+      "description": "Server staff roster member.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "role": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "rankColor": { "type": "string", "enum": ["purple", "gold", "cyan", "pink"] },
+        "minecraftUsername": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "bio": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "photoUrl": { "type": "string", "maxLength": 400000 },
+        "sortOrder": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "name", "role", "rankColor", "minecraftUsername", "bio", "sortOrder", "active"]
+    },
+    "WikiArticle": {
+      "title": "WikiArticle",
+      "description": "Server wiki guide or documentation article.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "content": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "sortOrder": { "type": "number" },
+        "published": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "title", "category", "summary", "content", "sortOrder", "published", "updatedAt"]
+    },
+    "ServerRule": {
+      "title": "ServerRule",
+      "description": "Server gameplay or community rule entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "punishment": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "severity": { "type": "string", "enum": ["Low", "Medium", "High", "Critical"] },
+        "sortOrder": { "type": "number" }
+      },
+      "required": ["id", "title", "category", "description", "punishment", "severity", "sortOrder"]
+    },
+    "SupportTicket": {
+      "title": "SupportTicket",
+      "description": "Player support ticket submitted from the Support page.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "minecraftUsername": { "type": "string", "minLength": 3, "maxLength": 16 },
+        "subject": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["Purchase Issue", "Account & Rank", "Bug Report", "Player Report", "Other"] },
+        "message": { "type": "string", "minLength": 10, "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["Open", "In Progress", "Resolved", "Closed"] },
+        "adminReply": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "userId", "minecraftUsername", "subject", "category", "message", "status", "createdAt", "updatedAt"]
+    },
+    "AdminActivityLog": {
+      "title": "AdminActivityLog",
+      "description": "Immutable admin audit log entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "target": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "details": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "actorEmail", "action", "target", "createdAt"]
+    },
+    "LinkedAccount": {
+      "title": "LinkedAccount",
+      "description": "Verified link between a VOLEXMC website user and a Minecraft Java account.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "minecraft_uuid": { "type": "string", "minLength": 32, "maxLength": 36 },
+        "minecraft_username": { "type": "string", "minLength": 3, "maxLength": 16, "pattern": "^[a-zA-Z0-9_]{3,16}$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "linked_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "minecraft_uuid", "minecraft_username", "user_id", "linked_at"]
+    },
+    "AuthCode": {
+      "title": "AuthCode",
+      "description": "Short-lived 6-character uppercase code for in-game /auth account linking.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 6, "maxLength": 6, "pattern": "^[A-Z0-9]{6}$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "minecraft_username": { "type": "string", "maxLength": 16 },
+        "expires_at": { "type": "string", "format": "date-time" },
+        "used": { "type": "boolean" }
+      },
+      "required": ["code", "user_id", "expires_at", "used"]
+    },
+    "StoreBridgeOrder": {
+      "title": "StoreBridgeOrder",
+      "description": "Pending or claimed Minecraft command delivery order for the StoreBridge plugin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "transaction_uuid": { "type": ["string", "null"], "maxLength": 128 },
+        "player": { "type": "string", "minLength": 3, "maxLength": 16, "pattern": "^[a-zA-Z0-9_]{3,16}$" },
+        "user_id": { "type": ["string", "null"], "maxLength": 128 },
+        "product_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "amount_npr": { "type": "number" },
+        "commands": { "type": "array" },
+        "status": { "type": "string", "enum": ["AWAITING_VERIFICATION", "PENDING_PAYMENT", "PENDING", "CLAIMED", "REJECTED", "FAILED"] },
+        "transaction_id": { "type": ["string", "null"], "maxLength": 128 },
+        "screenshot_url": { "type": ["string", "null"], "maxLength": 500000 },
+        "rejection_reason": { "type": ["string", "null"], "maxLength": 400 },
+        "esewa_ref_id": { "type": ["string", "null"], "maxLength": 128 },
+        "failure_reason": { "type": ["string", "null"], "maxLength": 240 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "paid_at": { "type": ["string", "null"], "format": "date-time" },
+        "claimed_at": { "type": ["string", "null"], "format": "date-time" }
+      },
+      "required": ["id", "player", "product_id", "commands", "status", "created_at"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin directory mapping UIDs to admin access."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Authenticated user profiles with PII restricted to owner and admins."
+    },
+    "/users/{uid}/wishlist/{productId}": {
+      "schema": { "$ref": "#/entities/WishlistItem" },
+      "description": "Private player wishlist items."
+    },
+    "/users/{uid}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/PlayerNotification" },
+      "description": "Private player notifications."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Store product categories."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Store catalog items."
+    },
+    "/paymentMethods/{methodId}": {
+      "schema": { "$ref": "#/entities/PaymentMethod" },
+      "description": "Configured payment methods and manual QR codes."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Player purchase orders awaiting verification and delivery."
+    },
+    "/refundRequests/{refundId}": {
+      "schema": { "$ref": "#/entities/RefundRequest" },
+      "description": "Player refund requests linked to owned orders."
+    },
+    "/coupons/{couponId}": {
+      "schema": { "$ref": "#/entities/Coupon" },
+      "description": "Admin-managed promo codes (restricted to admins)."
+    },
+    "/siteConfig/{configId}": {
+      "schema": { "$ref": "#/entities/SiteConfig" },
+      "description": "Dynamic homepage, banner, and server configuration."
+    },
+    "/storeSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Runtime currency, maintenance mode, and community goal settings."
+    },
+    "/websiteConfig/{configId}": {
+      "schema": { "$ref": "#/entities/WebsiteConfigDoc" },
+      "description": "Website editor published and draft configurations."
+    },
+    "/announcements/{announcementId}": {
+      "schema": { "$ref": "#/entities/Announcement" },
+      "description": "Public news and patch announcements."
+    },
+    "/serverEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/ServerEvent" },
+      "description": "Scheduled server events."
+    },
+    "/staff/{staffId}": {
+      "schema": { "$ref": "#/entities/StaffMember" },
+      "description": "Public staff team roster."
+    },
+    "/wikiArticles/{articleId}": {
+      "schema": { "$ref": "#/entities/WikiArticle" },
+      "description": "Public wiki knowledge base articles."
+    },
+    "/rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/ServerRule" },
+      "description": "Public server rules."
+    },
+    "/supportTickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/SupportTicket" },
+      "description": "Player support tickets."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminActivityLog" },
+      "description": "Immutable admin audit log entries."
+    },
+    "/linked_accounts/{linkId}": {
+      "schema": { "$ref": "#/entities/LinkedAccount" },
+      "description": "Verified links between website users and Minecraft accounts (server/admin managed)."
+    },
+    "/auth_codes/{code}": {
+      "schema": { "$ref": "#/entities/AuthCode" },
+      "description": "Temporary 6-character /auth linking codes (server/admin managed)."
+    },
+    "/storebridge_orders/{orderId}": {
+      "schema": { "$ref": "#/entities/StoreBridgeOrder" },
+      "description": "StoreBridge plugin pending and claimed command execution queue (admin only)."
+    }
+  }
+}

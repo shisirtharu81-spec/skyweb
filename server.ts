@@ -1,0 +1,3362 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import express from 'express';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  ADMIN_SESSION_COOKIE_NAME,
+  createAdminAuthManager,
+  type SafeAdminUser,
+} from './server/adminAuth.ts';
+import {
+  applyDeliveryAcknowledgement,
+  claimQueuedDeliveries,
+  createSecretsManager,
+  enqueueDeliveriesForOrder,
+  maskSecret,
+} from './server/deliveryEngine.ts';
+import {
+  createRbacMiddleware,
+  extractBearerToken,
+  isTrustedSameOrigin,
+  verifySupabaseAccessToken,
+  type RbacRequest,
+} from './server/supabaseAuth.ts';
+import {
+  buildEsewaPaymentForm,
+  decodeEsewaCallbackData,
+  generateEsewaTransactionUuid,
+  getEsewaEndpoints,
+  isEsewaTerminalFailureStatus,
+  normalizeEsewaMode,
+  verifyEsewaCallbackSignature,
+  verifyEsewaTransactionStatus,
+} from './server/esewaService.ts';
+import {
+  approveStoreBridgeOrder,
+  buildCommandsForOrderItems,
+  DEFAULT_STOREBRIDGE_META,
+  enqueueStoreBridgeOrder,
+  getPendingStoreBridgeOrders,
+  hasDuplicateTransactionId,
+  isStoreBridgeOnline,
+  issueAuthCode,
+  markStoreBridgeOrderClaimed,
+  markStoreBridgeOrderFailed,
+  markStoreBridgeOrderPaid,
+  MAX_COMMANDS_PER_PRODUCT,
+  normalizeStoreBridgeCommandList,
+  rejectStoreBridgeOrder,
+  verifyAuthCodeAndLink,
+} from './server/storeBridge.ts';
+import { createStoreStatePersistence } from './server/storeState.ts';
+import { DEFAULT_PRODUCTS, DEFAULT_RUNTIME_SETTINGS } from './src/data/seedData.ts';
+import type {
+  AnnouncementItem,
+  CouponItem,
+  OrderItem,
+  ProductItem,
+  RefundRequestItem,
+  ServerEventItem,
+  StoreRuntimeSettings,
+} from './src/types/store.ts';
+import {
+  convertInrAmount,
+  normalizeTransactionId,
+  validateAndApplyCoupon,
+  validateMinecraftUsername,
+  validatePaymentProofDataUrl,
+} from './src/utils/storeLogic.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+interface ServerStatusPayload {
+  ip: string;
+  online: boolean;
+  players: {
+    online: number;
+    max: number;
+  };
+  version: string;
+  motd: string;
+  latencyMs: number;
+  checkedAt: string;
+  source: 'mcsrvstat' | 'mcstatus' | 'unreachable';
+  maintenanceMode?: boolean;
+  maintenanceMessage?: string;
+}
+
+const statusCache = new Map<string, { expiresAt: number; payload: ServerStatusPayload }>();
+const CACHE_TTL_MS = 30_000;
+
+// Simple sliding-window IP rate limiter for plugin & player endpoints
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+function checkRateLimit(bucketKey: string, maxPerMinute: number): boolean {
+  const now = Date.now();
+  const entry = rateBuckets.get(bucketKey);
+  if (!entry || entry.resetAt <= now) {
+    rateBuckets.set(bucketKey, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (entry.count >= maxPerMinute) return false;
+  entry.count += 1;
+  return true;
+}
+
+function sanitizeServerAddress(raw: unknown): string {
+  if (typeof raw !== 'string') return 'play.volex.indevs.in';
+  const trimmed = raw.trim().slice(0, 100);
+  if (!/^[a-zA-Z0-9.\-:]+$/.test(trimmed)) {
+    return 'play.volex.indevs.in';
+  }
+  return trimmed;
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<Record<string, unknown> | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'VOLEXMC-Store-Status/1.0',
+        Accept: 'application/json',
+      },
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, unknown>;
+    return data;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function queryMinecraftServer(ip: string): Promise<ServerStatusPayload> {
+  const cached = statusCache.get(ip);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.payload;
+  }
+
+  const startedAt = Date.now();
+  const checkedAt = new Date().toISOString();
+
+  const primary = await fetchJsonWithTimeout(`https://api.mcsrvstat.us/3/${encodeURIComponent(ip)}`);
+  if (primary && typeof primary.online === 'boolean') {
+    const playersObj = (primary.players as Record<string, unknown> | undefined) || {};
+    const motdObj = (primary.motd as Record<string, unknown> | undefined) || {};
+    const motdClean = Array.isArray(motdObj.clean) ? String(motdObj.clean.join(' ')).trim() : '';
+    const payload: ServerStatusPayload = {
+      ip,
+      online: Boolean(primary.online),
+      players: {
+        online: typeof playersObj.online === 'number' ? playersObj.online : 0,
+        max: typeof playersObj.max === 'number' ? playersObj.max : 0,
+      },
+      version: typeof primary.version === 'string' && primary.version ? primary.version : '1.21.6',
+      motd: motdClean || 'VOLEXMC Network',
+      latencyMs: Date.now() - startedAt,
+      checkedAt,
+      source: 'mcsrvstat',
+    };
+    statusCache.set(ip, { expiresAt: Date.now() + CACHE_TTL_MS, payload });
+    return payload;
+  }
+
+  const fallback = await fetchJsonWithTimeout(`https://api.mcstatus.io/v2/status/java/${encodeURIComponent(ip)}`);
+  if (fallback && typeof fallback.online === 'boolean') {
+    const playersObj = (fallback.players as Record<string, unknown> | undefined) || {};
+    const versionObj = (fallback.version as Record<string, unknown> | undefined) || {};
+    const motdObj = (fallback.motd as Record<string, unknown> | undefined) || {};
+    const payload: ServerStatusPayload = {
+      ip,
+      online: Boolean(fallback.online),
+      players: {
+        online: typeof playersObj.online === 'number' ? playersObj.online : 0,
+        max: typeof playersObj.max === 'number' ? playersObj.max : 0,
+      },
+      version: typeof versionObj.name_clean === 'string' && versionObj.name_clean ? versionObj.name_clean : '1.21.6',
+      motd: typeof motdObj.clean === 'string' ? motdObj.clean.trim() : 'VOLEXMC Network',
+      latencyMs: Date.now() - startedAt,
+      checkedAt,
+      source: 'mcstatus',
+    };
+    statusCache.set(ip, { expiresAt: Date.now() + CACHE_TTL_MS, payload });
+    return payload;
+  }
+
+  const unreachablePayload: ServerStatusPayload = {
+    ip,
+    online: false,
+    players: { online: 0, max: 0 },
+    version: '1.21.6',
+    motd: 'Unable to reach status gateway',
+    latencyMs: Date.now() - startedAt,
+    checkedAt,
+    source: 'unreachable',
+  };
+  statusCache.set(ip, { expiresAt: Date.now() + 10_000, payload: unreachablePayload });
+  return unreachablePayload;
+}
+
+function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    const val = part.slice(eqIndex + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function getClientIp(req: express.Request): string {
+  const forwarded = req.headers['x-forwarded-for'];
+  const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+  if (typeof rawForwarded === 'string' && rawForwarded.trim()) {
+    return rawForwarded.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function isHttpsRequest(req: express.Request): boolean {
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') {
+    return true;
+  }
+  return Boolean(req.secure || req.protocol === 'https');
+}
+
+function setAdminSessionCookie(
+  req: express.Request,
+  res: express.Response,
+  token: string,
+  maxAgeSeconds: number
+) {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${maxAgeSeconds}`,
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) {
+    parts.push('Secure');
+    parts.push('Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearAdminSessionCookie(req: express.Request, res: express.Response) {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${ADMIN_SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (https) {
+    parts.push('Secure');
+    parts.push('Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+
+async function startServer() {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+
+  // Security headers across all responses (keeps iframe preview compatible)
+  app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-DNS-Prefetch-Control', 'off');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (isHttpsRequest(req)) {
+      res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+  });
+
+  // CORS handling for StoreBridge / PaperMC plugin API (header-authenticated, no browser cookies)
+  app.use('/api/plugin', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (typeof origin === 'string' && origin.trim()) {
+      const trustedSameOrigin = isTrustedSameOrigin(req);
+      const allowedOrigins = (process.env.PLUGIN_CORS_ORIGINS || '')
+        .split(',')
+        .map((o) => o.trim().toLowerCase())
+        .filter(Boolean);
+      const normalizedOrigin = origin.trim().toLowerCase();
+      if (trustedSameOrigin || allowedOrigins.includes(normalizedOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+      }
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, X-Pairing-Code, X-Volex-Plugin-Key, Authorization'
+    );
+    res.setHeader('Access-Control-Max-Age', '600');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  app.use(express.json({ limit: '8mb' }));
+
+  const dataDirOverride = process.env.VOLEX_DATA_DIR || undefined;
+  const adminAuth = createAdminAuthManager(
+    dataDirOverride ? { dataDir: dataDirOverride } : undefined
+  );
+  const storePersistence = createStoreStatePersistence(dataDirOverride);
+  const secretsManager = createSecretsManager(dataDirOverride);
+  adminAuth.bootstrapInitialAdminIfEmpty();
+  secretsManager.readSecrets();
+
+  const resolveSessionAdmin = (
+    req: express.Request
+  ): { admin: SafeAdminUser | null; fromCookie: boolean } => {
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieAdmin = adminAuth.verifySessionToken(cookies[ADMIN_SESSION_COOKIE_NAME]);
+    if (cookieAdmin) return { admin: cookieAdmin, fromCookie: true };
+    const bearerToken = extractBearerToken(req);
+    const bearerAdmin = adminAuth.verifySessionToken(bearerToken);
+    if (bearerAdmin) return { admin: bearerAdmin, fromCookie: false };
+    return { admin: null, fromCookie: false };
+  };
+
+  const resolveAdminFromRequest = (req: express.Request): SafeAdminUser | null =>
+    resolveSessionAdmin(req).admin;
+
+  const { requireAuthUser, requireAdminAuth } = createRbacMiddleware({
+    resolveSessionAdmin,
+    verifyAccessToken: verifySupabaseAccessToken,
+  });
+
+  const requirePluginAuth: express.RequestHandler = (req, res, next) => {
+    if (!checkRateLimit(`plugin:${getClientIp(req)}`, 120)) {
+      res.status(429).json({ error: 'Plugin polling rate limit exceeded.' });
+      return;
+    }
+    const headerKey =
+      (req.headers['x-volex-plugin-key'] as string | undefined) || extractBearerToken(req);
+    if (!secretsManager.verifyPluginKey(headerKey)) {
+      res.status(401).json({ error: 'Invalid Minecraft plugin API key.' });
+      return;
+    }
+    next();
+  };
+
+  const requireStoreBridgeAuth: express.RequestHandler = (req, res, next) => {
+    if (!checkRateLimit(`storebridge:${getClientIp(req)}`, 180)) {
+      res.status(429).json({ error: 'StoreBridge polling rate limit exceeded.' });
+      return;
+    }
+    const pairingHeader = req.get('X-Pairing-Code');
+    if (!pairingHeader || !secretsManager.verifyPairingCode(pairingHeader)) {
+      res.status(401).json({ error: 'Invalid or missing X-Pairing-Code header.' });
+      return;
+    }
+    const state = storePersistence.readState();
+    storePersistence.writeState({
+      ...state,
+      storebridgeMeta: {
+        ...DEFAULT_STOREBRIDGE_META,
+        ...(state.storebridgeMeta || {}),
+        lastPluginPingAt: new Date().toISOString(),
+        lastPluginEndpoint: req.path,
+      },
+    });
+    next();
+  };
+
+  const buildStoreBridgeStatus = () => {
+    const state = storePersistence.readState();
+    const secrets = secretsManager.readSecrets();
+    const meta = {
+      ...DEFAULT_STOREBRIDGE_META,
+      ...(state.storebridgeMeta || {}),
+    };
+    const sbOrders = state.storebridge_orders || [];
+    const linked = state.linked_accounts || [];
+    return {
+      online: isStoreBridgeOnline(meta.lastPluginPingAt),
+      lastPluginPingAt: meta.lastPluginPingAt,
+      lastPluginEndpoint: meta.lastPluginEndpoint,
+      pairingCode: secrets.pairingCode,
+      maskedPairingCode: maskSecret(secrets.pairingCode, 6),
+      autoQueueOnUnverifiedOrder: Boolean(meta.autoQueueOnUnverifiedOrder),
+      pendingPaymentCount: sbOrders.filter((o) => o.status === 'PENDING_PAYMENT').length,
+      awaitingVerificationCount: sbOrders.filter((o) => o.status === 'AWAITING_VERIFICATION').length,
+      pendingCount: sbOrders.filter((o) => o.status === 'PENDING').length,
+      claimedCount: sbOrders.filter((o) => o.status === 'CLAIMED').length,
+      rejectedCount: sbOrders.filter((o) => o.status === 'REJECTED').length,
+      failedCount: sbOrders.filter((o) => o.status === 'FAILED').length,
+      linkedAccountsCount: linked.length,
+      orders: sbOrders.slice(0, 150),
+      linkedAccounts: linked.slice(0, 200),
+    };
+  };
+
+  const getPublicAppBaseUrl = (req: express.Request): string => {
+    const proto = isHttpsRequest(req) ? 'https' : 'http';
+    const forwardedHost = req.headers['x-forwarded-host'];
+    const host =
+      typeof forwardedHost === 'string' && forwardedHost.trim()
+        ? forwardedHost.split(',')[0].trim()
+        : req.headers.host || 'localhost:3000';
+    return (process.env.APP_URL || `${proto}://${host}`).replace(/\/+$/, '');
+  };
+
+  const buildEsewaAdminStatus = () => {
+    const cfg = secretsManager.getEsewaConfig();
+    const endpoints = getEsewaEndpoints(cfg.mode);
+    return {
+      configured: Boolean(cfg.merchantCode && cfg.secretKey),
+      mode: cfg.mode,
+      merchantCode: cfg.merchantCode,
+      merchantCodeMasked: cfg.merchantCode ? maskSecret(cfg.merchantCode, 4) : 'Not configured',
+      secretConfigured: Boolean(cfg.secretKey),
+      formUrl: endpoints.formUrl,
+      statusCheckUrl: endpoints.statusCheckUrl,
+      successCallbackPath: '/api/payments/esewa/callback/success',
+      failureCallbackPath: '/api/payments/esewa/callback/failure',
+    };
+  };
+
+  const buildIntegrationStatus = () => {
+    const state = storePersistence.readState();
+    const secrets = secretsManager.readSecrets();
+    const hb = state.pluginHeartbeat || {
+      lastHeartbeatAt: null,
+      pluginVersion: null,
+      tps: null,
+      onlinePlayersReported: null,
+    };
+    const isConnected =
+      Boolean(hb.lastHeartbeatAt) &&
+      Date.now() - new Date(hb.lastHeartbeatAt!).getTime() < 5 * 60_000;
+
+    return {
+      pluginConnected: isConnected,
+      lastHeartbeatAt: hb.lastHeartbeatAt,
+      pluginVersion: hb.pluginVersion,
+      tps: hb.tps,
+      onlinePlayersReported: hb.onlinePlayersReported,
+      maskedPluginKey: maskSecret(secrets.pluginApiKey, 6),
+      rconConfigured: Boolean(secrets.rconHost && secrets.rconPassword),
+      rconHostMasked: secrets.rconHost ? maskSecret(secrets.rconHost, 4) : 'Not configured',
+      rconPort: secrets.rconPort,
+    };
+  };
+
+  const catalogProducts = (): ProductItem[] => {
+    const state = storePersistence.readState();
+    return Array.isArray(state.products) && state.products.length > 0
+      ? (state.products as unknown as ProductItem[])
+      : DEFAULT_PRODUCTS;
+  };
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, service: 'volexmc-store' });
+  });
+
+  app.get('/api/server-status', async (req, res) => {
+    const ip = sanitizeServerAddress(req.query.ip);
+    const status = await queryMinecraftServer(ip);
+    const state = storePersistence.readState();
+    const settings = state.storeSettings || DEFAULT_RUNTIME_SETTINGS;
+    res.json({
+      ...status,
+      maintenanceMode: Boolean(settings.maintenanceMode),
+      maintenanceMessage: settings.maintenanceMessage,
+    });
+  });
+
+  app.get('/api/store/public', (_req, res) => {
+    res.json(storePersistence.getPublicPayload());
+  });
+
+  app.get('/api/recent-purchases', (_req, res) => {
+    res.json({ items: storePersistence.getRecentPublicPurchases(10) });
+  });
+
+  app.post('/api/coupons/validate', (req, res) => {
+    const body = (req.body || {}) as { code?: string; subtotalInr?: number };
+    const state = storePersistence.readState();
+    const result = validateAndApplyCoupon({
+      code: String(body.code || ''),
+      coupons: state.coupons || [],
+      subtotalInr: Number(body.subtotalInr || 0),
+    });
+    if (!result.valid) {
+      res.status(400).json({ valid: false, error: result.error });
+      return;
+    }
+    res.json({
+      valid: true,
+      code: result.coupon!.code,
+      description: result.coupon!.description,
+      discountInr: result.discountInr,
+      finalTotalInr: result.finalTotalInr,
+    });
+  });
+
+  // Privacy-safe player lookup endpoint (never exposes emails, payment proofs, or secrets)
+  app.get('/api/player-lookup', (req, res) => {
+    const ignRaw = String(req.query.ign || '');
+    const check = validateMinecraftUsername(ignRaw);
+    if (!check.valid) {
+      res.status(400).json({ error: check.error || 'Invalid Minecraft username.' });
+      return;
+    }
+    const state = storePersistence.readState();
+    const ignLower = check.cleaned.toLowerCase();
+    const matchingOrders = (state.orders as unknown as OrderItem[]).filter(
+      (o) =>
+        (o.minecraftUsername || '').toLowerCase() === ignLower &&
+        (o.status === 'Approved' || o.status === 'Delivered') &&
+        o.refundStatus !== 'Approved'
+    );
+    const synced = state.playerStats?.[ignLower];
+
+    let inferredRank = 'Explorer';
+    for (const o of matchingOrders) {
+      const name = (o.productName || '').toUpperCase();
+      if (name.includes('MVP')) {
+        inferredRank = 'MVP';
+        break;
+      }
+      if (name.includes('VIP') || name.includes('BUNDLE')) {
+        inferredRank = 'VIP';
+      }
+    }
+
+    res.json({
+      minecraftUsername: check.cleaned,
+      currentRank: synced?.currentRank || inferredRank,
+      playtimeHours: synced?.playtimeHours ?? 0,
+      questsCompleted: synced?.questsCompleted ?? 0,
+      realmBalance: synced?.realmBalance ?? 0,
+      online: Boolean(synced?.online),
+      lastSeenAt: synced?.lastSeenAt || null,
+      verifiedPurchasesCount: matchingOrders.length,
+      source: synced ? 'plugin' : 'derived',
+    });
+  });
+
+  // Verified Supabase session & server-side role check
+  app.get('/api/auth/me', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const state = storePersistence.readState();
+    const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
+    const isAdminUser = identity.isAuthorizedAdmin || existing?.role === 'admin';
+    res.json({
+      uid: identity.uid,
+      email: identity.email,
+      emailVerified: identity.emailVerified,
+      displayName: existing?.displayName || identity.displayName,
+      photoURL: existing?.photoURL || identity.photoURL,
+      role: isAdminUser ? 'ADMIN' : 'USER',
+      isAdmin: isAdminUser,
+      profile: existing || null,
+    });
+  });
+
+  // Update authenticated player's Minecraft username safely
+  app.patch('/api/player/profile', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const body = (req.body || {}) as { minecraftUsername?: string; displayName?: string };
+    const state = storePersistence.readState();
+    const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
+    let cleanedIgn = typeof existing?.minecraftUsername === 'string' ? existing.minecraftUsername : undefined;
+    if (body.minecraftUsername !== undefined) {
+      const check = validateMinecraftUsername(String(body.minecraftUsername || ''));
+      if (!check.valid) {
+        res.status(400).json({ error: check.error || 'Invalid Minecraft username.' });
+        return;
+      }
+      cleanedIgn = check.cleaned;
+    }
+    const now = new Date().toISOString();
+    const updated = {
+      uid: identity.uid,
+      email: identity.email || String(existing?.email || ''),
+      displayName: String(body.displayName || existing?.displayName || identity.displayName || 'VOLEXMC Player').slice(0, 100),
+      ...(cleanedIgn ? { minecraftUsername: cleanedIgn } : {}),
+      photoURL: String(existing?.photoURL || identity.photoURL || ''),
+      role: existing?.role === 'admin' || identity.isAuthorizedAdmin ? 'admin' : 'user',
+      status: existing?.status === 'Suspended' ? 'Suspended' : 'Active',
+      createdAt: existing?.createdAt || now,
+      updatedAt: now,
+    };
+    storePersistence.upsertCollectionItem('users', updated, 'uid');
+    res.json({ ok: true, profile: updated });
+  });
+
+  // Player-synced state (notifications, wishlist, orders, tickets, refunds, stats, profile)
+  app.get('/api/player/state', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const requestedUid = String(req.query.uid || '').trim();
+    if (requestedUid && requestedUid !== identity.uid && !identity.isAuthorizedAdmin) {
+      res.status(403).json({ error: 'Forbidden: cannot access another player profile.' });
+      return;
+    }
+    const uid = requestedUid && identity.isAuthorizedAdmin ? requestedUid : identity.uid;
+    const ign = String(req.query.ign || '').trim();
+    const state = storePersistence.readState();
+    const notifications = (state.notifications || [])
+      .filter((n) => n.userId === uid || n.userId === '*')
+      .slice(0, 40);
+    const wishlistIds = state.wishlists?.[uid] || [];
+    const userOrders = (state.orders as unknown as OrderItem[]).filter(
+      (o) => o.userId === uid
+    );
+    const userTickets = (state.supportTickets || []).filter(
+      (t) => String(t.userId || '') === uid
+    );
+    const deliveryByOrder: Record<string, string> = {};
+    for (const job of state.deliveryJobs || []) {
+      const existing = deliveryByOrder[job.orderId];
+      if (!existing || job.status === 'Failed' || job.status === 'Queued') {
+        deliveryByOrder[job.orderId] = job.status;
+      }
+    }
+    const refundRequests = (state.refundRequests || []).filter((r) => r.userId === uid);
+    const playerProfile = state.users.find((u) => String(u.uid || '') === uid) || null;
+    const effectiveIgn =
+      ign || (typeof playerProfile?.minecraftUsername === 'string' ? playerProfile.minecraftUsername : '');
+    const playerStats = effectiveIgn
+      ? state.playerStats?.[effectiveIgn.toLowerCase()] || null
+      : null;
+
+    res.json({
+      profile: playerProfile,
+      orders: userOrders,
+      supportTickets: userTickets,
+      notifications,
+      wishlistIds,
+      orderSync: userOrders.map((o) => ({
+        id: o.id,
+        status: o.status,
+        refundStatus: o.refundStatus || 'None',
+        deliveryStatus: deliveryByOrder[o.id] || o.deliveryStatus,
+        adminNotes: o.adminNotes,
+      })),
+      refundRequests,
+      playerStats,
+    });
+  });
+
+  app.post('/api/player/wishlist', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const body = (req.body || {}) as { uid?: string; productId?: string };
+    const requestedUid = String(body.uid || '').trim();
+    if (requestedUid && requestedUid !== identity.uid) {
+      res.status(403).json({ error: 'Forbidden: cannot modify another player wishlist.' });
+      return;
+    }
+    const uid = identity.uid;
+    const productId = String(body.productId || '').trim();
+    if (!productId) {
+      res.status(400).json({ error: 'productId required.' });
+      return;
+    }
+    const state = storePersistence.readState();
+    const wishlists = { ...(state.wishlists || {}) };
+    const current = new Set(wishlists[uid] || []);
+    let added = false;
+    if (current.has(productId)) {
+      current.delete(productId);
+    } else {
+      current.add(productId);
+      added = true;
+    }
+    wishlists[uid] = Array.from(current);
+    storePersistence.writeState({ ...state, wishlists });
+    res.json({ ok: true, added, wishlistIds: wishlists[uid] });
+  });
+
+  app.post('/api/player/notifications/read', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const body = (req.body || {}) as { uid?: string; notificationId?: string };
+    const requestedUid = String(body.uid || '').trim();
+    if (requestedUid && requestedUid !== identity.uid) {
+      res.status(403).json({ error: 'Forbidden: cannot modify another player notifications.' });
+      return;
+    }
+    const uid = identity.uid;
+    const state = storePersistence.readState();
+    const next = (state.notifications || []).map((n) => {
+      if (n.userId !== uid) return n;
+      if (!body.notificationId || n.id === body.notificationId) {
+        return { ...n, read: true };
+      }
+      return n;
+    });
+    storePersistence.writeState({ ...state, notifications: next });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/player/refund-request', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const body = (req.body || {}) as {
+      orderId?: string;
+      userId?: string;
+      reason?: string;
+    };
+    const requestedUid = String(body.userId || '').trim();
+    if (requestedUid && requestedUid !== identity.uid) {
+      res.status(403).json({ error: 'Forbidden: cannot request refunds for another player.' });
+      return;
+    }
+    const orderId = String(body.orderId || '').trim();
+    const userId = identity.uid;
+    const reason = String(body.reason || '').trim().slice(0, 600);
+    if (!orderId || reason.length < 8) {
+      res.status(400).json({ error: 'Provide a valid orderId and detailed refund reason (8+ chars).' });
+      return;
+    }
+    const state = storePersistence.readState();
+    const orderIdx = state.orders.findIndex((o) => String(o.id || '') === orderId);
+    if (orderIdx === -1) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const order = state.orders[orderIdx] as unknown as OrderItem;
+    if (order.userId !== userId) {
+      res.status(403).json({ error: 'You may only request refunds for your own orders.' });
+      return;
+    }
+    if (order.refundStatus === 'Requested' || order.refundStatus === 'Approved') {
+      res.status(400).json({ error: 'A refund request already exists for this order.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const refundItem: RefundRequestItem = {
+      id: `ref_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      orderId,
+      userId,
+      minecraftUsername: order.minecraftUsername,
+      amountInr: order.amountInr,
+      reason,
+      status: 'Requested',
+      createdAt: now,
+      updatedAt: now,
+    };
+    state.orders[orderIdx] = {
+      ...state.orders[orderIdx],
+      refundStatus: 'Requested',
+      refundReason: reason,
+      updatedAt: now,
+    };
+    state.refundRequests = [refundItem, ...(state.refundRequests || [])];
+    storePersistence.writeState(state);
+    storePersistence.pushNotification({
+      userId,
+      title: 'Refund Request Received',
+      message: `Your refund request for order ${orderId} (${order.productName}) is under review by billing staff.`,
+      category: 'payment',
+      linkUrl: '/account',
+    });
+    res.json({ ok: true, refund: refundItem });
+  });
+
+  // Manual eSewa QR Payment Submission (requires JPG/PNG/WEBP <=5MB screenshot + unique Transaction ID)
+  app.post('/api/orders/manual-esewa', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    if (!checkRateLimit(`manual_esewa:${identity.uid}`, 20)) {
+      res.status(429).json({ error: 'Too many order submissions. Please wait a moment.' });
+      return;
+    }
+
+    const state = storePersistence.readState();
+    if (state.storeSettings?.maintenanceMode) {
+      res.status(503).json({
+        error: 'Store checkout is temporarily paused during scheduled realm maintenance.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      id?: string;
+      minecraftUsername?: string;
+      items?: Array<{ productId?: string; quantity?: number }>;
+      paymentMethodId?: string;
+      paymentMethodName?: string;
+      paymentProofUrl?: string;
+      transactionId?: string;
+      transactionRef?: string;
+      couponCode?: string;
+    };
+
+    const mcCheck = validateMinecraftUsername(String(body.minecraftUsername || ''));
+    if (!mcCheck.valid) {
+      res.status(400).json({ error: mcCheck.error || 'Enter a valid Minecraft username.' });
+      return;
+    }
+
+    const txnCheck = normalizeTransactionId(body.transactionId ?? body.transactionRef);
+    if (!txnCheck.valid) {
+      res.status(400).json({ error: txnCheck.error || 'Transaction ID / Reference Code is required.' });
+      return;
+    }
+
+    const proofCheck = validatePaymentProofDataUrl(body.paymentProofUrl);
+    if (!proofCheck.valid) {
+      res.status(400).json({ error: proofCheck.error || 'Valid JPG, PNG, or WEBP screenshot is required.' });
+      return;
+    }
+
+    const orderId =
+      typeof body.id === 'string' && /^[a-zA-Z0-9_-]{4,128}$/.test(body.id.trim())
+        ? body.id.trim()
+        : `ord_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+    // Block duplicate transaction IDs across all existing orders & StoreBridge records
+    if (
+      hasDuplicateTransactionId({
+        orders: state.orders,
+        storeBridgeOrders: state.storebridge_orders || [],
+        transactionId: txnCheck.cleaned,
+        excludeOrderId: orderId,
+      })
+    ) {
+      res.status(409).json({
+        error: 'This Transaction ID has already been used for another order. Please submit a unique payment reference.',
+      });
+      return;
+    }
+
+    if (!Array.isArray(body.items) || body.items.length === 0) {
+      res.status(400).json({ error: 'Select at least one product before submitting.' });
+      return;
+    }
+
+    const catalog = catalogProducts();
+    const byId = new Map(catalog.map((p) => [p.id, p]));
+    const resolvedItems: Array<{
+      product: ProductItem;
+      quantity: number;
+    }> = [];
+    for (const rawItem of body.items.slice(0, 20)) {
+      const prod = typeof rawItem?.productId === 'string' ? byId.get(rawItem.productId) : undefined;
+      if (!prod) {
+        res.status(400).json({ error: 'One or more selected products could not be found in the catalog.' });
+        return;
+      }
+      const qty = Math.max(1, Math.min(20, Math.round(Number(rawItem?.quantity) || 1)));
+      resolvedItems.push({ product: prod, quantity: qty });
+    }
+
+    const subtotalInr = resolvedItems.reduce(
+      (sum, entry) => sum + Math.max(0, Math.round(Number(entry.product.priceInr) || 0)) * entry.quantity,
+      0
+    );
+    let finalAmountInr = Math.max(1, subtotalInr);
+    let appliedCouponCode: string | undefined;
+    let verifiedDiscountInr = 0;
+
+    if (typeof body.couponCode === 'string' && body.couponCode.trim()) {
+      const couponCheck = validateAndApplyCoupon({
+        code: body.couponCode,
+        coupons: state.coupons || [],
+        subtotalInr,
+      });
+      if (couponCheck.valid && couponCheck.coupon) {
+        appliedCouponCode = couponCheck.coupon.code;
+        verifiedDiscountInr = couponCheck.discountInr;
+        finalAmountInr = couponCheck.finalTotalInr;
+        state.coupons = (state.coupons || []).map((c) =>
+          c.id === couponCheck.coupon!.id ? { ...c, usedCount: c.usedCount + 1 } : c
+        );
+      }
+    }
+
+    const nprRate = state.storeSettings?.nprPerInrRate || DEFAULT_RUNTIME_SETTINGS.nprPerInrRate;
+    const amountNpr = convertInrAmount(finalAmountInr, 'NPR', nprRate);
+    const totalCount = resolvedItems.reduce((s, i) => s + i.quantity, 0);
+    const first = resolvedItems[0].product;
+    const productName =
+      resolvedItems.length === 1 && resolvedItems[0].quantity === 1
+        ? first.name
+        : resolvedItems.length === 1
+          ? `${first.name} x${resolvedItems[0].quantity}`
+          : `${first.name} + ${resolvedItems.length - 1} more (${totalCount} items)`;
+
+    const lineItems = resolvedItems.map((entry) => ({
+      productId: entry.product.id,
+      productName: entry.product.name,
+      quantity: entry.quantity,
+      priceInr: Math.max(0, Math.round(Number(entry.product.priceInr) || 0)),
+    }));
+
+    const commands = buildCommandsForOrderItems({
+      order: { productId: first.id, productName, items: lineItems },
+      products: catalog,
+    });
+
+    const now = new Date().toISOString();
+    const methodId =
+      typeof body.paymentMethodId === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(body.paymentMethodId.trim())
+        ? body.paymentMethodId.trim()
+        : 'esewa';
+    const methodName =
+      typeof body.paymentMethodName === 'string' && body.paymentMethodName.trim()
+        ? body.paymentMethodName.trim().slice(0, 50)
+        : 'eSewa';
+
+    const cleanOrder: Record<string, unknown> = {
+      id: orderId,
+      userId: identity.uid,
+      ...(identity.email ? { customerEmail: identity.email } : {}),
+      minecraftUsername: mcCheck.cleaned,
+      productId: first.id,
+      productName,
+      productImage: first.imageUrl,
+      items: lineItems,
+      subtotalInr,
+      amountInr: finalAmountInr,
+      amountNpr,
+      ...(appliedCouponCode ? { couponCode: appliedCouponCode } : {}),
+      ...(verifiedDiscountInr > 0 ? { discountInr: verifiedDiscountInr } : {}),
+      currencyDisplayed: 'NPR',
+      paymentMethodId: methodId,
+      paymentMethodName: methodName,
+      paymentProofUrl: String(body.paymentProofUrl).trim(),
+      transactionRef: txnCheck.cleaned,
+      transaction_id: txnCheck.cleaned,
+      commands,
+      status: 'AWAITING_VERIFICATION',
+      refundStatus: 'None',
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    // Save into StoreBridge orders table strictly as AWAITING_VERIFICATION (NEVER exposed to plugin until approved!)
+    const sbResult = enqueueStoreBridgeOrder({
+      orders: state.storebridge_orders || [],
+      id: orderId,
+      transactionId: txnCheck.cleaned,
+      screenshotUrl: String(body.paymentProofUrl).trim(),
+      player: mcCheck.cleaned,
+      userId: identity.uid,
+      productId: first.id,
+      amountNpr,
+      commands,
+      status: 'AWAITING_VERIFICATION',
+      paidAt: null,
+      now,
+    });
+
+    const nextOrders = [
+      cleanOrder,
+      ...state.orders.filter((o) => String(o.id || '') !== orderId),
+    ];
+
+    storePersistence.writeState({
+      ...state,
+      orders: nextOrders,
+      storebridge_orders: sbResult.orders,
+    });
+
+    storePersistence.pushNotification({
+      userId: identity.uid,
+      title: 'Payment Submitted for Verification',
+      message: `Order ${orderId} (${productName} · NPR ${amountNpr}) is awaiting admin verification. Ref: ${txnCheck.cleaned}`,
+      category: 'purchase',
+      linkUrl: '/orders',
+    });
+
+    storePersistence.appendActivityLog({
+      actorEmail: identity.email || identity.uid,
+      action: 'MANUAL_ESEWA_SUBMITTED',
+      target: orderId,
+      details: `${mcCheck.cleaned} · ${productName} · NPR ${amountNpr} · Ref: ${txnCheck.cleaned}`,
+    });
+
+    res.json({
+      ok: true,
+      id: orderId,
+      amountInr: finalAmountInr,
+      amountNpr,
+      transactionId: txnCheck.cleaned,
+      commands,
+      status: 'AWAITING_VERIFICATION',
+      order: cleanOrder,
+    });
+  });
+
+  app.post('/api/orders/sync', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const order = req.body as Record<string, unknown> | undefined;
+    if (!order || typeof order.id !== 'string' || typeof order.minecraftUsername !== 'string') {
+      res.status(400).json({ error: 'Invalid order payload.' });
+      return;
+    }
+    if (typeof order.userId === 'string' && order.userId.trim() && order.userId.trim() !== identity.uid) {
+      res.status(403).json({ error: 'Forbidden: cannot create or modify another player order.' });
+      return;
+    }
+
+    const txnCheck = normalizeTransactionId(order.transaction_id ?? order.transactionRef);
+    if (!txnCheck.valid) {
+      res.status(400).json({ error: txnCheck.error || 'Transaction ID / Reference Code is required.' });
+      return;
+    }
+
+    if (typeof order.paymentProofUrl === 'string' && order.paymentProofUrl.startsWith('data:')) {
+      const proofCheck = validatePaymentProofDataUrl(order.paymentProofUrl);
+      if (!proofCheck.valid) {
+        res.status(400).json({ error: proofCheck.error || 'Invalid payment screenshot.' });
+        return;
+      }
+    }
+
+    const state = storePersistence.readState();
+    if (
+      hasDuplicateTransactionId({
+        orders: state.orders,
+        storeBridgeOrders: state.storebridge_orders || [],
+        transactionId: txnCheck.cleaned,
+        excludeOrderId: order.id,
+      })
+    ) {
+      res.status(409).json({
+        error: 'This Transaction ID has already been used for another order.',
+      });
+      return;
+    }
+
+    const subtotalInr = Number(order.subtotalInr || order.amountInr || 0);
+    let finalAmountInr = Number(order.amountInr || subtotalInr || 0);
+    let appliedCouponCode: string | undefined;
+    let verifiedDiscountInr = 0;
+
+    if (typeof order.couponCode === 'string' && order.couponCode.trim()) {
+      const couponCheck = validateAndApplyCoupon({
+        code: order.couponCode,
+        coupons: state.coupons || [],
+        subtotalInr,
+      });
+      if (couponCheck.valid && couponCheck.coupon) {
+        appliedCouponCode = couponCheck.coupon.code;
+        verifiedDiscountInr = couponCheck.discountInr;
+        finalAmountInr = couponCheck.finalTotalInr;
+        state.coupons = (state.coupons || []).map((c) =>
+          c.id === couponCheck.coupon!.id ? { ...c, usedCount: c.usedCount + 1 } : c
+        );
+      }
+    }
+
+    const nprRate = state.storeSettings?.nprPerInrRate || DEFAULT_RUNTIME_SETTINGS.nprPerInrRate;
+    const amountNpr =
+      typeof order.amountNpr === 'number' && Number.isFinite(order.amountNpr) && order.amountNpr > 0
+        ? Math.round(order.amountNpr)
+        : convertInrAmount(finalAmountInr, 'NPR', nprRate);
+
+    const commands = buildCommandsForOrderItems({
+      order: order as unknown as OrderItem,
+      products: catalogProducts(),
+    });
+
+    const cleanOrder: Record<string, unknown> = {
+      ...order,
+      userId: identity.uid,
+      ...(identity.email ? { customerEmail: identity.email } : {}),
+      subtotalInr,
+      amountInr: finalAmountInr,
+      amountNpr,
+      transactionRef: txnCheck.cleaned,
+      transaction_id: txnCheck.cleaned,
+      commands,
+      ...(appliedCouponCode ? { couponCode: appliedCouponCode } : {}),
+      ...(verifiedDiscountInr > 0 ? { discountInr: verifiedDiscountInr } : {}),
+      status: 'AWAITING_VERIFICATION',
+      refundStatus: 'None',
+      createdAt: order.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    delete cleanOrder.adminNotes;
+    delete cleanOrder.deliveryStatus;
+
+    // Mirror strictly as AWAITING_VERIFICATION in StoreBridge — never exposed to plugin until approved
+    const sbResult = enqueueStoreBridgeOrder({
+      orders: state.storebridge_orders || [],
+      id: String(cleanOrder.id),
+      transactionId: txnCheck.cleaned,
+      screenshotUrl:
+        typeof cleanOrder.paymentProofUrl === 'string' ? cleanOrder.paymentProofUrl : null,
+      player: String(cleanOrder.minecraftUsername),
+      userId: identity.uid,
+      productId: String(cleanOrder.productId || 'custom'),
+      amountNpr,
+      commands,
+      status: 'AWAITING_VERIFICATION',
+      paidAt: null,
+    });
+
+    const nextOrders = [
+      cleanOrder,
+      ...state.orders.filter((o) => String(o.id || '') !== String(cleanOrder.id)),
+    ];
+    storePersistence.writeState({
+      ...state,
+      orders: nextOrders,
+      storebridge_orders: sbResult.orders,
+    });
+
+    storePersistence.pushNotification({
+      userId: identity.uid,
+      title: 'Order Submitted for Verification',
+      message: `Order ${cleanOrder.id} (${String(cleanOrder.productName || 'Item')}) is awaiting admin payment verification.`,
+      category: 'purchase',
+      linkUrl: '/orders',
+    });
+
+    res.json({
+      ok: true,
+      id: cleanOrder.id,
+      amountInr: finalAmountInr,
+      amountNpr,
+      status: 'AWAITING_VERIFICATION',
+      storebridgeQueued: false,
+    });
+  });
+
+  // ========================================================================
+  // Player Minecraft Account Linking API (/api/account/*)
+  // ========================================================================
+  app.get('/api/account/link-status', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const state = storePersistence.readState();
+    const account = (state.linked_accounts || []).find((a) => a.user_id === identity.uid) || null;
+    const nowMs = Date.now();
+    const activeEntry =
+      (state.auth_codes || []).find(
+        (c) =>
+          c.user_id === identity.uid &&
+          !c.used &&
+          new Date(c.expires_at).getTime() > nowMs
+      ) || null;
+
+    res.json({
+      linked: Boolean(account),
+      account,
+      activeCode: activeEntry
+        ? {
+            code: activeEntry.code,
+            expires_at: activeEntry.expires_at,
+            command: `/auth ${activeEntry.code}`,
+          }
+        : null,
+    });
+  });
+
+  app.post('/api/account/link-code', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    if (!checkRateLimit(`link_code:${identity.uid}:${getClientIp(req)}`, 10)) {
+      res.status(429).json({ error: 'Too many code requests. Please wait a minute and try again.' });
+      return;
+    }
+    const body = (req.body || {}) as { minecraftUsername?: string };
+    const state = storePersistence.readState();
+    const existingUser = state.users.find((u) => String(u.uid || '') === identity.uid);
+    const ignHint =
+      (typeof body.minecraftUsername === 'string' && body.minecraftUsername.trim()) ||
+      (typeof existingUser?.minecraftUsername === 'string' ? existingUser.minecraftUsername : '');
+
+    const issued = issueAuthCode({
+      authCodes: state.auth_codes || [],
+      userId: identity.uid,
+      minecraftUsername: ignHint,
+    });
+
+    storePersistence.writeState({
+      ...state,
+      auth_codes: issued.authCodes,
+    });
+
+    res.status(200).json({
+      code: issued.record.code,
+      expires_at: issued.record.expires_at,
+      command: `/auth ${issued.record.code}`,
+    });
+  });
+
+  app.delete('/api/account/link', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const state = storePersistence.readState();
+    const nextLinks = (state.linked_accounts || []).filter((a) => a.user_id !== identity.uid);
+    storePersistence.writeState({
+      ...state,
+      linked_accounts: nextLinks,
+    });
+    res.json({ ok: true, linked: false });
+  });
+
+  app.post('/api/users/sync', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const profile = req.body as Record<string, unknown> | undefined;
+    if (!profile) {
+      res.status(400).json({ error: 'Invalid user profile payload.' });
+      return;
+    }
+    if (typeof profile.uid === 'string' && profile.uid.trim() && profile.uid.trim() !== identity.uid) {
+      res.status(403).json({ error: 'Forbidden: cannot modify another user profile.' });
+      return;
+    }
+    const resolvedEmail = identity.email || (typeof profile.email === 'string' ? profile.email : '');
+    if (!resolvedEmail) {
+      res.status(400).json({ error: 'Verified email required.' });
+      return;
+    }
+    const state = storePersistence.readState();
+    const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
+    storePersistence.upsertCollectionItem(
+      'users',
+      {
+        uid: identity.uid,
+        email: resolvedEmail,
+        displayName: String(profile.displayName || existing?.displayName || 'VOLEXMC Player'),
+        minecraftUsername: profile.minecraftUsername
+          ? String(profile.minecraftUsername)
+          : existing?.minecraftUsername,
+        photoURL: profile.photoURL ? String(profile.photoURL) : existing?.photoURL,
+        // Never allow client requests to escalate role or un-suspend themselves
+        role: existing?.role === 'admin' ? 'admin' : 'user',
+        status: existing?.status === 'Suspended' ? 'Suspended' : 'Active',
+        createdAt: existing?.createdAt || profile.createdAt || new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      'uid'
+    );
+    res.json({ ok: true, role: existing?.role === 'admin' ? 'admin' : 'user' });
+  });
+
+  app.post('/api/tickets/sync', requireAuthUser, (req, res) => {
+    const identity = (req as RbacRequest).authUser!;
+    const ticket = req.body as Record<string, unknown> | undefined;
+    if (!ticket || typeof ticket.id !== 'string' || typeof ticket.subject !== 'string') {
+      res.status(400).json({ error: 'Invalid ticket payload.' });
+      return;
+    }
+    if (typeof ticket.userId === 'string' && ticket.userId.trim() && ticket.userId.trim() !== identity.uid) {
+      res.status(403).json({ error: 'Forbidden: cannot create a ticket for another user.' });
+      return;
+    }
+    const cleanTicket: Record<string, unknown> = {
+      ...ticket,
+      userId: identity.uid,
+      status: 'Open',
+      createdAt: ticket.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    delete cleanTicket.adminReply;
+    storePersistence.upsertCollectionItem('supportTickets', cleanTicket, 'id');
+    res.json({ ok: true });
+  });
+
+  // ========================================================================
+  // eSewa (Nepal) ePay v2 Payment Gateway API (Server-Signed & Verified)
+  // ========================================================================
+  app.get('/api/payments/esewa/status', (_req, res) => {
+    const cfg = secretsManager.getEsewaConfig();
+    res.json({
+      configured: Boolean(cfg.merchantCode && cfg.secretKey),
+      mode: cfg.mode,
+    });
+  });
+
+  app.post('/api/payments/esewa/initiate', requireAuthUser, (req, res) => {
+    const authUser = (req as RbacRequest).authUser!;
+    if (!checkRateLimit(`esewa:init:${authUser.uid}`, 20)) {
+      res.status(429).json({ error: 'Too many eSewa payment requests. Please wait a minute.' });
+      return;
+    }
+
+    const cfg = secretsManager.getEsewaConfig();
+    if (!cfg.merchantCode || !cfg.secretKey) {
+      res.status(503).json({
+        error: 'Direct gateway checkout is not enabled. Use the existing eSewa QR / Proof checkout flow.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      minecraftUsername?: string;
+      items?: Array<{ productId?: string; quantity?: number }>;
+      couponCode?: string;
+    };
+
+    const mcCheck = validateMinecraftUsername(String(body.minecraftUsername || ''));
+    if (!mcCheck.valid) {
+      res.status(400).json({ error: mcCheck.error || 'Enter a valid Minecraft username.' });
+      return;
+    }
+
+    if (!Array.isArray(body.items) || body.items.length === 0) {
+      res.status(400).json({ error: 'Cart is empty. Add at least one product before paying.' });
+      return;
+    }
+
+    const state = storePersistence.readState();
+    if (state.storeSettings?.maintenanceMode) {
+      res.status(503).json({
+        error: 'Store checkout is temporarily paused during scheduled maintenance.',
+      });
+      return;
+    }
+
+    const products = catalogProducts();
+    const productById = new Map(products.map((p) => [p.id, p]));
+    const nprRate = state.storeSettings?.nprPerInrRate || DEFAULT_RUNTIME_SETTINGS.nprPerInrRate;
+
+    const lineItems: Array<{
+      productId: string;
+      productName: string;
+      quantity: number;
+      priceInr: number;
+      priceNpr: number;
+    }> = [];
+    let subtotalInr = 0;
+    let subtotalNpr = 0;
+
+    for (const rawItem of body.items.slice(0, 20)) {
+      const prodId = String(rawItem?.productId || '').trim();
+      const prod = productById.get(prodId);
+      if (!prod || !prod.active) {
+        res.status(400).json({
+          error: `Product "${prodId || 'unknown'}" is unavailable or no longer active.`,
+        });
+        return;
+      }
+      const qty = Math.max(1, Math.min(20, Math.floor(Number(rawItem?.quantity) || 1)));
+      const unitNpr =
+        typeof prod.priceNpr === 'number' && Number.isFinite(prod.priceNpr) && prod.priceNpr > 0
+          ? Math.round(prod.priceNpr * 100) / 100
+          : convertInrAmount(prod.priceInr, 'NPR', nprRate);
+
+      subtotalInr += prod.priceInr * qty;
+      subtotalNpr += unitNpr * qty;
+      lineItems.push({
+        productId: prod.id,
+        productName: prod.name,
+        quantity: qty,
+        priceInr: prod.priceInr,
+        priceNpr: unitNpr,
+      });
+    }
+
+    let finalAmountInr = Math.max(1, Math.round(subtotalInr));
+    let finalAmountNpr = Math.max(1, Math.round(subtotalNpr * 100) / 100);
+    let appliedCouponCode = '';
+    let discountInr = 0;
+
+    if (typeof body.couponCode === 'string' && body.couponCode.trim()) {
+      const couponCheck = validateAndApplyCoupon({
+        code: body.couponCode,
+        coupons: state.coupons || [],
+        subtotalInr,
+      });
+      if (couponCheck.valid && couponCheck.coupon) {
+        appliedCouponCode = couponCheck.coupon.code;
+        discountInr = couponCheck.discountInr;
+        finalAmountInr = couponCheck.finalTotalInr;
+        const ratio = subtotalInr > 0 ? couponCheck.finalTotalInr / subtotalInr : 1;
+        finalAmountNpr = Math.max(1, Math.round(subtotalNpr * ratio));
+      }
+    }
+
+    const first = lineItems[0];
+    const orderId = `ord_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    const transactionUuid = generateEsewaTransactionUuid();
+    const label =
+      lineItems.length === 1 && first.quantity === 1
+        ? first.productName
+        : lineItems.length === 1
+          ? `${first.productName} x${first.quantity}`
+          : `${first.productName} + ${lineItems.length - 1} more`;
+
+    const commands = buildCommandsForOrderItems({
+      order: {
+        productId: first.productId,
+        productName: first.productName,
+        items: lineItems.map((i) => ({
+          productId: i.productId,
+          productName: i.productName,
+          quantity: i.quantity,
+          priceInr: i.priceInr,
+        })),
+      },
+      products,
+    });
+
+    const nowIso = new Date().toISOString();
+    const sbResult = enqueueStoreBridgeOrder({
+      orders: state.storebridge_orders || [],
+      id: orderId,
+      transactionUuid,
+      player: mcCheck.cleaned,
+      userId: authUser.uid,
+      productId: first.productId,
+      amountNpr: finalAmountNpr,
+      commands,
+      status: 'PENDING_PAYMENT',
+      paidAt: null,
+      now: nowIso,
+    });
+
+    const mainOrderDoc: Record<string, unknown> = {
+      id: orderId,
+      userId: authUser.uid,
+      customerEmail: authUser.email || '',
+      minecraftUsername: mcCheck.cleaned,
+      productId: first.productId,
+      productName: label,
+      productImage: productById.get(first.productId)?.imageUrl || '',
+      items: lineItems.map((i) => ({
+        productId: i.productId,
+        productName: i.productName,
+        quantity: i.quantity,
+        priceInr: i.priceInr,
+      })),
+      amountInr: finalAmountInr,
+      subtotalInr,
+      ...(appliedCouponCode ? { couponCode: appliedCouponCode, discountInr } : {}),
+      currencyDisplayed: 'NPR',
+      paymentMethodId: 'esewa',
+      paymentMethodName: 'eSewa (Nepal)',
+      paymentProofUrl: 'esewa-gateway-v2',
+      transactionRef: transactionUuid,
+      status: 'Pending',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    storePersistence.writeState({
+      ...state,
+      storebridge_orders: sbResult.orders,
+      orders: [mainOrderDoc, ...state.orders].slice(0, 1000),
+    });
+
+    const baseUrl = getPublicAppBaseUrl(req);
+    const successUrl = `${baseUrl}/api/payments/esewa/callback/success`;
+    const failureUrl = `${baseUrl}/api/payments/esewa/callback/failure?orderId=${encodeURIComponent(orderId)}&transaction_uuid=${encodeURIComponent(transactionUuid)}`;
+
+    const paymentForm = buildEsewaPaymentForm({
+      config: cfg,
+      amountNpr: finalAmountNpr,
+      transactionUuid,
+      successUrl,
+      failureUrl,
+    });
+
+    storePersistence.appendActivityLog({
+      actorEmail: authUser.email || authUser.uid,
+      action: 'ESEWA_ORDER_INITIATED',
+      target: orderId,
+      details: `Created PENDING_PAYMENT order (${transactionUuid}) for ${mcCheck.cleaned} — NPR ${finalAmountNpr}`,
+    });
+
+    res.status(200).json({
+      ok: true,
+      orderId,
+      transactionUuid,
+      amountNpr: finalAmountNpr,
+      actionUrl: paymentForm.actionUrl,
+      formFields: paymentForm.formFields,
+    });
+  });
+
+  app.get('/api/payments/esewa/callback/success', async (req, res) => {
+    const rawData = typeof req.query.data === 'string' ? req.query.data : '';
+    const decoded = decodeEsewaCallbackData(rawData);
+    if (!decoded || !decoded.transaction_uuid) {
+      res.redirect('/payment/esewa/failure?reason=invalid_callback');
+      return;
+    }
+
+    const txUuid = String(decoded.transaction_uuid).trim();
+    const state = storePersistence.readState();
+    const order = (state.storebridge_orders || []).find((o) => o.transaction_uuid === txUuid);
+    if (!order) {
+      res.redirect(`/payment/esewa/failure?reason=order_not_found&txn=${encodeURIComponent(txUuid)}`);
+      return;
+    }
+
+    // Idempotent reload support
+    if (order.status === 'PENDING' || order.status === 'CLAIMED') {
+      res.redirect(
+        `/payment/esewa/success?orderId=${encodeURIComponent(order.id)}&txn=${encodeURIComponent(txUuid)}&ref=${encodeURIComponent(order.esewa_ref_id || '')}&amount=${encodeURIComponent(String(order.amount_npr || ''))}&status=${encodeURIComponent(order.status)}`
+      );
+      return;
+    }
+
+    const cfg = secretsManager.getEsewaConfig();
+    if (!cfg.merchantCode || !cfg.secretKey) {
+      res.redirect(`/payment/esewa/failure?orderId=${encodeURIComponent(order.id)}&reason=config_missing`);
+      return;
+    }
+
+    // Step 1: Verify callback HMAC-SHA256 signature if provided
+    if (decoded.signature && decoded.signed_field_names) {
+      const sigOk = verifyEsewaCallbackSignature(decoded, cfg.secretKey);
+      if (!sigOk) {
+        res.redirect(`/payment/esewa/failure?orderId=${encodeURIComponent(order.id)}&reason=invalid_signature`);
+        return;
+      }
+    }
+
+    // Step 2: Authoritative server-side Status Check API verification
+    const expectedAmountNpr = Number(order.amount_npr || 0);
+    const verification = await verifyEsewaTransactionStatus({
+      config: cfg,
+      transactionUuid: txUuid,
+      expectedAmountNpr,
+    });
+
+    if (!verification.verified) {
+      if (isEsewaTerminalFailureStatus(verification.status)) {
+        const latest = storePersistence.readState();
+        const failed = markStoreBridgeOrderFailed({
+          orders: latest.storebridge_orders || [],
+          idOrTransactionUuid: order.id,
+          reason: verification.error || `eSewa verification failed (${verification.status})`,
+        });
+        const nextMainOrders = latest.orders.map((o) =>
+          String(o.id || '') === order.id
+            ? {
+                ...o,
+                status: 'Rejected',
+                adminNotes: verification.error || `eSewa status: ${verification.status}`,
+                updatedAt: new Date().toISOString(),
+              }
+            : o
+        );
+        storePersistence.writeState({
+          ...latest,
+          storebridge_orders: failed.orders,
+          orders: nextMainOrders,
+        });
+      }
+      res.redirect(
+        `/payment/esewa/failure?orderId=${encodeURIComponent(order.id)}&txn=${encodeURIComponent(txUuid)}&reason=${encodeURIComponent(verification.status)}`
+      );
+      return;
+    }
+
+    // Step 3: Transition PENDING_PAYMENT -> PENDING (ready for StoreBridge Minecraft delivery)
+    const latest = storePersistence.readState();
+    const refId = verification.refId || (decoded.transaction_code ? String(decoded.transaction_code) : null);
+    const paidIso = new Date().toISOString();
+    const paidResult = markStoreBridgeOrderPaid({
+      orders: latest.storebridge_orders || [],
+      idOrTransactionUuid: order.id,
+      esewaRefId: refId,
+      now: paidIso,
+    });
+
+    const nextMainOrders = latest.orders.map((o) =>
+      String(o.id || '') === order.id
+        ? {
+            ...o,
+            status: 'Approved',
+            deliveryStatus: 'Queued',
+            transactionRef: refId || txUuid,
+            adminNotes: `eSewa verified (${cfg.mode}) · Ref: ${refId || 'COMPLETE'}`,
+            updatedAt: paidIso,
+          }
+        : o
+    );
+
+    storePersistence.writeState({
+      ...latest,
+      storebridge_orders: paidResult.orders,
+      orders: nextMainOrders,
+    });
+
+    if (order.user_id && !paidResult.alreadyPaid) {
+      storePersistence.pushNotification({
+        userId: order.user_id,
+        title: 'eSewa Payment Verified!',
+        message: `Your order ${order.id} (NPR ${expectedAmountNpr}) is verified and queued for in-game delivery to ${order.player}.`,
+        category: 'payment',
+        linkUrl: '/orders',
+      });
+    }
+
+    storePersistence.appendActivityLog({
+      actorEmail: 'esewa-gateway',
+      action: 'ESEWA_PAYMENT_VERIFIED',
+      target: order.id,
+      details: `Verified COMPLETE (${txUuid}, Ref: ${refId || 'N/A'}) — NPR ${expectedAmountNpr} queued as PENDING`,
+    });
+
+    res.redirect(
+      `/payment/esewa/success?orderId=${encodeURIComponent(order.id)}&txn=${encodeURIComponent(txUuid)}&ref=${encodeURIComponent(refId || '')}&amount=${encodeURIComponent(String(expectedAmountNpr))}&status=PENDING`
+    );
+  });
+
+  app.get('/api/payments/esewa/callback/failure', (req, res) => {
+    const queryOrderId = typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
+    const queryTxn = typeof req.query.transaction_uuid === 'string' ? req.query.transaction_uuid.trim() : '';
+    const decoded = typeof req.query.data === 'string' ? decodeEsewaCallbackData(req.query.data) : null;
+    const key = queryOrderId || queryTxn || (decoded?.transaction_uuid ? String(decoded.transaction_uuid) : '');
+
+    if (key) {
+      const state = storePersistence.readState();
+      const failed = markStoreBridgeOrderFailed({
+        orders: state.storebridge_orders || [],
+        idOrTransactionUuid: key,
+        reason: 'Payment cancelled or failed on eSewa.',
+      });
+      if (failed.ok && failed.order?.status === 'FAILED') {
+        const nextMainOrders = state.orders.map((o) =>
+          String(o.id || '') === failed.order!.id && String(o.status || '') === 'Pending'
+            ? {
+                ...o,
+                status: 'Rejected',
+                adminNotes: 'eSewa payment cancelled or failed.',
+                updatedAt: new Date().toISOString(),
+              }
+            : o
+        );
+        storePersistence.writeState({
+          ...state,
+          storebridge_orders: failed.orders,
+          orders: nextMainOrders,
+        });
+        storePersistence.appendActivityLog({
+          actorEmail: 'esewa-gateway',
+          action: 'ESEWA_PAYMENT_FAILED',
+          target: failed.order.id,
+          details: 'Marked order FAILED after eSewa failure callback',
+        });
+      }
+      res.redirect(`/payment/esewa/failure?orderId=${encodeURIComponent(failed.order?.id || key)}&reason=cancelled`);
+      return;
+    }
+
+    res.redirect('/payment/esewa/failure?reason=cancelled');
+  });
+
+  app.get('/api/payments/esewa/order-status/:orderId', requireAuthUser, (req, res) => {
+    const authUser = (req as RbacRequest).authUser!;
+    const state = storePersistence.readState();
+    const order = (state.storebridge_orders || []).find((o) => o.id === req.params.orderId);
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    if (order.user_id && order.user_id !== authUser.uid && !authUser.isAuthorizedAdmin) {
+      res.status(403).json({ error: 'Not authorized to inspect this order.' });
+      return;
+    }
+    res.json({
+      id: order.id,
+      transaction_uuid: order.transaction_uuid || null,
+      player: order.player,
+      product_id: order.product_id,
+      amount_npr: order.amount_npr ?? null,
+      status: order.status,
+      esewa_ref_id: order.esewa_ref_id || null,
+      failure_reason: order.failure_reason || null,
+      created_at: order.created_at,
+      paid_at: order.paid_at || null,
+      claimed_at: order.claimed_at,
+    });
+  });
+
+  // ========================================================================
+  // StoreBridge Minecraft Plugin Integration API (X-Pairing-Code)
+  // ========================================================================
+  app.get('/api/plugin/orders/pending', requireStoreBridgeAuth, (_req, res) => {
+    const state = storePersistence.readState();
+    const pending = getPendingStoreBridgeOrders(state.storebridge_orders || []);
+    res.status(200).json(pending);
+  });
+
+  app.post('/api/plugin/orders/claimed', requireStoreBridgeAuth, (req, res) => {
+    const body = (req.body || {}) as { id?: unknown };
+    const state = storePersistence.readState();
+    const result = markStoreBridgeOrderClaimed({
+      orders: state.storebridge_orders || [],
+      id: body.id,
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ success: false, error: result.error });
+      return;
+    }
+
+    const claimedId = result.order!.id;
+    let nextMainOrders = state.orders;
+    let targetUserId = '';
+    let matchedMainOrder = false;
+    nextMainOrders = state.orders.map((o) => {
+      if (String(o.id || '') !== claimedId) return o;
+      matchedMainOrder = true;
+      targetUserId = String(o.userId || '');
+      return {
+        ...o,
+        status: 'Delivered',
+        deliveryStatus: 'Delivered',
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
+    storePersistence.writeState({
+      ...state,
+      storebridge_orders: result.orders,
+      ...(matchedMainOrder ? { orders: nextMainOrders } : {}),
+    });
+
+    if (matchedMainOrder && targetUserId) {
+      storePersistence.pushNotification({
+        userId: targetUserId,
+        title: 'In-Game Delivery Claimed!',
+        message: `Your order ${claimedId} has been executed for ${result.order!.player} on the Minecraft server.`,
+        category: 'delivery',
+        linkUrl: '/orders',
+      });
+    }
+
+    res.status(200).json({ success: true });
+  });
+
+  app.post('/api/plugin/auth/verify', requireStoreBridgeAuth, (req, res) => {
+    const body = (req.body || {}) as { uuid?: unknown; player?: unknown; code?: unknown };
+    const state = storePersistence.readState();
+    const result = verifyAuthCodeAndLink({
+      authCodes: state.auth_codes || [],
+      linkedAccounts: state.linked_accounts || [],
+      uuid: body.uuid,
+      player: body.player,
+      code: body.code,
+    });
+
+    if (!result.ok || !result.linkedAccount) {
+      res.status(result.status).json({ success: false, error: result.error || 'Invalid auth code.' });
+      return;
+    }
+
+    const linked = result.linkedAccount;
+    const nextUsers = state.users.map((u) =>
+      String(u.uid || '') === linked.user_id
+        ? {
+            ...u,
+            minecraftUsername: linked.minecraft_username,
+            updatedAt: linked.linked_at,
+          }
+        : u
+    );
+
+    storePersistence.writeState({
+      ...state,
+      auth_codes: result.authCodes,
+      linked_accounts: result.linkedAccounts,
+      users: nextUsers,
+    });
+
+    storePersistence.pushNotification({
+      userId: linked.user_id,
+      title: 'Minecraft Account Linked!',
+      message: `Your website account is now linked to ${linked.minecraft_username}.`,
+      category: 'announcement',
+      linkUrl: '/dashboard',
+    });
+
+    storePersistence.appendActivityLog({
+      actorEmail: 'storebridge-plugin',
+      action: 'ACCOUNT_LINKED',
+      target: linked.minecraft_username,
+      details: `Linked UUID ${linked.minecraft_uuid} to user ${linked.user_id}`,
+    });
+
+    res.status(200).json({
+      success: true,
+      id: linked.id,
+      player: linked.minecraft_username,
+      uuid: linked.minecraft_uuid,
+      user_id: linked.user_id,
+    });
+  });
+
+  // PaperMC 1.21.6 Companion Plugin API (/api/plugin/*)
+  app.post('/api/plugin/heartbeat', requirePluginAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      pluginVersion?: string;
+      tps?: number;
+      onlinePlayers?: number;
+      players?: Array<{
+        username: string;
+        rank?: string;
+        playtimeHours?: number;
+        kills?: number;
+        questsCompleted?: number;
+        balance?: number;
+      }>;
+    };
+
+    const state = storePersistence.readState();
+    const now = new Date().toISOString();
+    const nextStats = { ...(state.playerStats || {}) };
+    if (Array.isArray(body.players)) {
+      for (const p of body.players.slice(0, 200)) {
+        const check = validateMinecraftUsername(String(p.username || ''));
+        if (!check.valid) continue;
+        nextStats[check.cleaned.toLowerCase()] = {
+          minecraftUsername: check.cleaned,
+          currentRank: String(p.rank || 'Explorer').slice(0, 32),
+          playtimeHours: Number.isFinite(p.playtimeHours) ? Math.max(0, Number(p.playtimeHours)) : 0,
+          kills: Number.isFinite(p.kills) ? Math.max(0, Number(p.kills)) : 0,
+          questsCompleted: Number.isFinite(p.questsCompleted)
+            ? Math.max(0, Number(p.questsCompleted))
+            : 0,
+          realmBalance: Number.isFinite(p.balance) ? Math.max(0, Number(p.balance)) : 0,
+          online: true,
+          lastSeenAt: now,
+          source: 'plugin',
+        };
+      }
+    }
+
+    storePersistence.writeState({
+      ...state,
+      playerStats: nextStats,
+      pluginHeartbeat: {
+        lastHeartbeatAt: now,
+        pluginVersion: String(body.pluginVersion || '1.0.0').slice(0, 32),
+        tps: typeof body.tps === 'number' ? Math.round(body.tps * 100) / 100 : 20,
+        onlinePlayersReported: typeof body.onlinePlayers === 'number' ? body.onlinePlayers : 0,
+      },
+    });
+    res.json({ ok: true, serverTime: now });
+  });
+
+  app.get('/api/plugin/poll-deliveries', requirePluginAuth, (req, res) => {
+    const limit = Math.max(1, Math.min(20, Number(req.query.limit || 10)));
+    const state = storePersistence.readState();
+    const { claimed, jobs } = claimQueuedDeliveries(state.deliveryJobs || [], limit);
+    if (claimed.length > 0) {
+      storePersistence.writeState({ ...state, deliveryJobs: jobs });
+    }
+    res.json({
+      deliveries: claimed.map((j) => ({
+        jobId: j.id,
+        orderId: j.orderId,
+        minecraftUsername: j.minecraftUsername,
+        productName: j.productName,
+        commands: j.commands,
+      })),
+    });
+  });
+
+  app.post('/api/plugin/ack-delivery', requirePluginAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      jobId?: string;
+      success?: boolean;
+      message?: string;
+    };
+    if (!body.jobId) {
+      res.status(400).json({ error: 'jobId is required.' });
+      return;
+    }
+    const state = storePersistence.readState();
+    const ack = applyDeliveryAcknowledgement({
+      jobs: state.deliveryJobs || [],
+      logs: state.deliveryLogs || [],
+      jobId: String(body.jobId),
+      success: Boolean(body.success),
+      channel: 'plugin',
+      message: body.message ? String(body.message).slice(0, 240) : undefined,
+    });
+    if (!ack.updatedJob) {
+      res.status(404).json({ error: 'Delivery job not found.' });
+      return;
+    }
+
+    let nextOrders = [...state.orders];
+    let targetUserId = '';
+    if (ack.orderFullyDelivered) {
+      nextOrders = nextOrders.map((o) => {
+        if (String(o.id || '') !== ack.updatedJob!.orderId) return o;
+        targetUserId = String(o.userId || '');
+        return {
+          ...o,
+          status: 'Delivered',
+          deliveryStatus: 'Delivered',
+          updatedAt: new Date().toISOString(),
+        };
+      });
+    }
+
+    storePersistence.writeState({
+      ...state,
+      orders: nextOrders,
+      deliveryJobs: ack.jobs,
+      deliveryLogs: ack.logs,
+    });
+
+    if (ack.orderFullyDelivered && targetUserId) {
+      storePersistence.pushNotification({
+        userId: targetUserId,
+        title: 'In-Game Delivery Complete!',
+        message: `${ack.updatedJob.productName} has been delivered to ${ack.updatedJob.minecraftUsername} on play.volex.indevs.in.`,
+        category: 'delivery',
+        linkUrl: '/account',
+      });
+    }
+
+    res.json({
+      ok: true,
+      job: ack.updatedJob,
+      orderFullyDelivered: ack.orderFullyDelivered,
+    });
+  });
+
+  // Admin Auth Endpoints
+  app.get('/api/admin/auth/status', async (req, res) => {
+    const configured = adminAuth.hasConfiguredAdmin();
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      const fbIdentity = await verifySupabaseAccessToken(bearer);
+      if (fbIdentity && !fbIdentity.isAuthorizedAdmin) {
+        res.json({
+          configured,
+          setupRequired: !configured,
+          authenticated: false,
+          admin: null,
+        });
+        return;
+      }
+    }
+    const admin = resolveAdminFromRequest(req);
+    res.json({
+      configured,
+      setupRequired: !configured,
+      authenticated: Boolean(admin),
+      admin,
+    });
+  });
+
+  app.post('/api/admin/auth/login', async (req, res) => {
+    if (!isTrustedSameOrigin(req)) {
+      res.status(403).json({ error: 'Cross-origin admin login request blocked.' });
+      return;
+    }
+    const bearer = extractBearerToken(req);
+    if (bearer) {
+      const fbIdentity = await verifySupabaseAccessToken(bearer);
+      if (fbIdentity && !fbIdentity.isAuthorizedAdmin) {
+        res.status(403).json({ error: 'Standard player accounts cannot access the administrator portal.' });
+        return;
+      }
+    }
+    const body = (req.body || {}) as {
+      identifier?: string;
+      email?: string;
+      password?: string;
+      rememberMe?: boolean;
+    };
+    const identifier = String(body.identifier ?? body.email ?? '');
+    const password = String(body.password ?? '');
+    const rememberMe = Boolean(body.rememberMe);
+    const clientKey = getClientIp(req);
+
+    const result = await adminAuth.authenticate({
+      identifier,
+      password,
+      rememberMe,
+      clientKey,
+    });
+
+    if (!result.ok) {
+      if (result.retryAfterSeconds) {
+        res.setHeader('Retry-After', String(result.retryAfterSeconds));
+      }
+      res.status(result.status).json({
+        error: result.error,
+        setupRequired: Boolean(result.setupRequired),
+        retryAfterSeconds: result.retryAfterSeconds,
+      });
+      return;
+    }
+
+    storePersistence.appendActivityLog({
+      actorEmail: result.admin.email,
+      action: 'ADMIN_LOGIN',
+      target: 'Admin Session',
+      details: `Signed in from ${clientKey}`,
+    });
+
+    setAdminSessionCookie(req, res, result.token, result.maxAgeSeconds);
+    res.json({
+      authenticated: true,
+      admin: result.admin,
+      sessionToken: result.token,
+    });
+  });
+
+  app.post('/api/admin/auth/logout', (req, res) => {
+    const admin = resolveAdminFromRequest(req);
+    if (admin) {
+      adminAuth.revokeAdminSession(admin.id);
+      storePersistence.appendActivityLog({
+        actorEmail: admin.email,
+        action: 'ADMIN_LOGOUT',
+        target: 'Admin Session',
+        details: 'Administrator signed out',
+      });
+    }
+    clearAdminSessionCookie(req, res);
+    res.json({ authenticated: false });
+  });
+
+  app.post('/api/admin/auth/change-password', requireAdminAuth, async (req, res) => {
+    const admin = (req as express.Request & { adminUser: SafeAdminUser }).adminUser;
+    const body = (req.body || {}) as { currentPassword?: string; newPassword?: string };
+    const result = await adminAuth.changePassword({
+      adminId: admin.id,
+      currentPassword: String(body.currentPassword || ''),
+      newPassword: String(body.newPassword || ''),
+    });
+
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    storePersistence.appendActivityLog({
+      actorEmail: admin.email,
+      action: 'PASSWORD_ROTATED',
+      target: 'Admin Security',
+      details: 'Administrator password updated and session cookie rotated',
+    });
+
+    setAdminSessionCookie(req, res, result.token, result.maxAgeSeconds);
+    res.json({ ok: true, admin: result.admin, sessionToken: result.token });
+  });
+
+  const actorOf = (req: express.Request) =>
+    (req as express.Request & { adminUser?: SafeAdminUser }).adminUser?.email || 'admin';
+
+  // Protected Admin Management API (/api/admin/*)
+  app.get('/api/admin/overview', requireAdminAuth, (_req, res) => {
+    const state = storePersistence.readState();
+    res.json({
+      orders: state.orders,
+      users: state.users,
+      supportTickets: state.supportTickets,
+      activityLogs: state.activityLogs || [],
+      websitePublished: state.websitePublished || null,
+      websiteDraft: state.websiteDraft || state.websitePublished || null,
+      websiteVersions: state.websiteVersions || [],
+      coupons: state.coupons || [],
+      deliveryJobs: state.deliveryJobs || [],
+      deliveryLogs: state.deliveryLogs || [],
+      refundRequests: state.refundRequests || [],
+      announcements: state.announcements || [],
+      serverEvents: state.serverEvents || [],
+      storeSettings: state.storeSettings || DEFAULT_RUNTIME_SETTINGS,
+      integrationStatus: buildIntegrationStatus(),
+      publicStore: storePersistence.getPublicPayload(),
+    });
+  });
+
+  app.get('/api/admin/activity-logs', requireAdminAuth, (_req, res) => {
+    const state = storePersistence.readState();
+    res.json({ logs: state.activityLogs || [] });
+  });
+
+  // Website Editor Draft / Publish / Discard / Versions
+  app.get('/api/admin/website', requireAdminAuth, (_req, res) => {
+    const state = storePersistence.readState();
+    res.json({
+      published: state.websitePublished || null,
+      draft: state.websiteDraft || state.websitePublished || null,
+      versions: state.websiteVersions || [],
+    });
+  });
+
+  app.put('/api/admin/website/draft', requireAdminAuth, (req, res) => {
+    const draftPayload = (req.body || {}) as Record<string, unknown>;
+    const updated = storePersistence.saveWebsiteDraft(draftPayload);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'WEBSITE_DRAFT_SAVED',
+      target: 'Website Editor',
+      details: 'Saved Website Editor draft without publishing live',
+    });
+    res.json({
+      ok: true,
+      draft: updated.websiteDraft,
+      published: updated.websitePublished || null,
+      versions: updated.websiteVersions || [],
+    });
+  });
+
+  app.post('/api/admin/website/publish', requireAdminAuth, (req, res) => {
+    const body = req.body as Record<string, unknown> | undefined;
+    const override = body && Object.keys(body).length > 0 ? body : undefined;
+    const updated = storePersistence.publishWebsiteDraft(override, actorOf(req));
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'WEBSITE_PUBLISHED',
+      target: 'Website Editor',
+      details: 'Published Website Editor configuration to live public store',
+    });
+    res.json({
+      ok: true,
+      published: updated.websitePublished,
+      draft: updated.websiteDraft,
+      siteConfig: updated.siteConfig,
+      versions: updated.websiteVersions || [],
+    });
+  });
+
+  app.post('/api/admin/website/versions/:id/restore', requireAdminAuth, (req, res) => {
+    const updated = storePersistence.restoreWebsiteVersion(req.params.id);
+    if (!updated) {
+      res.status(404).json({ error: 'Version snapshot not found.' });
+      return;
+    }
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'WEBSITE_VERSION_RESTORED',
+      target: req.params.id,
+      details: `Loaded historical snapshot ${req.params.id} into Website Editor draft`,
+    });
+    res.json({
+      ok: true,
+      draft: updated.websiteDraft,
+      versions: updated.websiteVersions || [],
+    });
+  });
+
+  app.post('/api/admin/website/discard', requireAdminAuth, (req, res) => {
+    const updated = storePersistence.discardWebsiteDraft();
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'WEBSITE_DRAFT_DISCARDED',
+      target: 'Website Editor',
+      details: 'Reverted unpublished draft changes back to live configuration',
+    });
+    res.json({
+      ok: true,
+      draft: updated.websiteDraft || null,
+      published: updated.websitePublished || null,
+    });
+  });
+
+  app.put('/api/admin/products/:id', requireAdminAuth, (req, res) => {
+    const rawBody = (req.body || {}) as Record<string, unknown>;
+    const item: Record<string, unknown> = {
+      ...rawBody,
+      id: req.params.id,
+    };
+    if (Array.isArray(rawBody.deliveryCommands)) {
+      const normalizedCmds = normalizeStoreBridgeCommandList(
+        rawBody.deliveryCommands,
+        MAX_COMMANDS_PER_PRODUCT
+      );
+      if (normalizedCmds.length > 0) {
+        item.deliveryCommands = normalizedCmds;
+      } else {
+        delete item.deliveryCommands;
+      }
+    }
+    storePersistence.upsertCollectionItem('products', item, 'id', true);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'PRODUCT_SAVED',
+      target: String(item.name || req.params.id),
+      details: `Saved product (${req.params.id})`,
+    });
+    res.json({ ok: true, item });
+  });
+
+  app.delete('/api/admin/products/:id', requireAdminAuth, (req, res) => {
+    storePersistence.deleteCollectionItem('products', req.params.id);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'PRODUCT_DELETED',
+      target: req.params.id,
+      details: `Deleted product ${req.params.id}`,
+    });
+    res.json({ ok: true });
+  });
+
+  app.put('/api/admin/categories/:id', requireAdminAuth, (req, res) => {
+    const item: Record<string, unknown> = {
+      ...(req.body as Record<string, unknown>),
+      id: req.params.id,
+    };
+    storePersistence.upsertCollectionItem('categories', item, 'id');
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'CATEGORY_SAVED',
+      target: String(item.name || req.params.id),
+      details: `Saved category (${req.params.id})`,
+    });
+    res.json({ ok: true, item });
+  });
+
+  app.delete('/api/admin/categories/:id', requireAdminAuth, (req, res) => {
+    storePersistence.deleteCollectionItem('categories', req.params.id);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'CATEGORY_DELETED',
+      target: req.params.id,
+      details: `Deleted category ${req.params.id}`,
+    });
+    res.json({ ok: true });
+  });
+
+  // Coupons CRUD
+  app.put('/api/admin/coupons/:id', requireAdminAuth, (req, res) => {
+    const body = req.body as Partial<CouponItem>;
+    const code = String(body.code || req.params.id).trim().toUpperCase();
+    const coupon: CouponItem = {
+      id: req.params.id,
+      code,
+      description: String(body.description || `${code} discount`),
+      discountType: body.discountType === 'fixed' ? 'fixed' : 'percent',
+      discountValue: Math.max(1, Number(body.discountValue || 10)),
+      minOrderInr: Math.max(0, Number(body.minOrderInr || 0)),
+      ...(body.maxDiscountInr ? { maxDiscountInr: Math.max(1, Number(body.maxDiscountInr)) } : {}),
+      maxUses: Math.max(0, Number(body.maxUses || 100)),
+      usedCount: Math.max(0, Number(body.usedCount || 0)),
+      ...(body.expiresAt ? { expiresAt: String(body.expiresAt) } : {}),
+      active: body.active !== false,
+      updatedAt: new Date().toISOString(),
+    };
+    const state = storePersistence.readState();
+    const list = [...(state.coupons || [])];
+    const idx = list.findIndex((c) => c.id === coupon.id);
+    if (idx >= 0) list[idx] = coupon;
+    else list.unshift(coupon);
+    storePersistence.writeState({ ...state, coupons: list });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'COUPON_SAVED',
+      target: coupon.code,
+      details: `Saved promo code ${coupon.code} (${coupon.discountValue}${coupon.discountType === 'percent' ? '%' : ' INR'})`,
+    });
+    res.json({ ok: true, coupon, coupons: list });
+  });
+
+  app.delete('/api/admin/coupons/:id', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const next = (state.coupons || []).filter((c) => c.id !== req.params.id);
+    storePersistence.writeState({ ...state, coupons: next });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'COUPON_DELETED',
+      target: req.params.id,
+      details: `Deleted promo code ${req.params.id}`,
+    });
+    res.json({ ok: true, coupons: next });
+  });
+
+  // Announcements & Server Events CRUD
+  app.put('/api/admin/announcements/:id', requireAdminAuth, (req, res) => {
+    const body = req.body as Partial<AnnouncementItem>;
+    const now = new Date().toISOString();
+    const state = storePersistence.readState();
+    const list = [...(state.announcements || [])];
+    const existing = list.find((a) => a.id === req.params.id);
+    const item: AnnouncementItem = {
+      id: req.params.id,
+      title: String(body.title || 'Announcement'),
+      tag: (body.tag as AnnouncementItem['tag']) || 'Update',
+      summary: String(body.summary || ''),
+      content: String(body.content || ''),
+      ...(body.imageUrl ? { imageUrl: String(body.imageUrl) } : {}),
+      pinned: Boolean(body.pinned),
+      published: body.published !== false,
+      createdAt: existing?.createdAt || body.createdAt || now,
+      updatedAt: now,
+    };
+    const idx = list.findIndex((a) => a.id === item.id);
+    if (idx >= 0) list[idx] = item;
+    else list.unshift(item);
+    storePersistence.writeState({ ...state, announcements: list });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'ANNOUNCEMENT_SAVED',
+      target: item.title,
+      details: `Saved announcement (${item.tag})`,
+    });
+    res.json({ ok: true, item, announcements: list });
+  });
+
+  app.delete('/api/admin/announcements/:id', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const next = (state.announcements || []).filter((a) => a.id !== req.params.id);
+    storePersistence.writeState({ ...state, announcements: next });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'ANNOUNCEMENT_DELETED',
+      target: req.params.id,
+      details: `Removed announcement ${req.params.id}`,
+    });
+    res.json({ ok: true, announcements: next });
+  });
+
+  app.put('/api/admin/events/:id', requireAdminAuth, (req, res) => {
+    const body = req.body as Partial<ServerEventItem>;
+    const state = storePersistence.readState();
+    const list = [...(state.serverEvents || [])];
+    const item: ServerEventItem = {
+      id: req.params.id,
+      title: String(body.title || 'Server Event'),
+      category: (body.category as ServerEventItem['category']) || 'Tournament',
+      startsAt: String(body.startsAt || new Date().toISOString()),
+      ...(body.endsAt ? { endsAt: String(body.endsAt) } : {}),
+      rewardSummary: String(body.rewardSummary || ''),
+      description: String(body.description || ''),
+      ...(body.bannerUrl ? { bannerUrl: String(body.bannerUrl) } : {}),
+      active: body.active !== false,
+    };
+    const idx = list.findIndex((e) => e.id === item.id);
+    if (idx >= 0) list[idx] = item;
+    else list.unshift(item);
+    storePersistence.writeState({ ...state, serverEvents: list });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'EVENT_SAVED',
+      target: item.title,
+      details: `Saved server event (${item.category})`,
+    });
+    res.json({ ok: true, item, serverEvents: list });
+  });
+
+  app.delete('/api/admin/events/:id', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const next = (state.serverEvents || []).filter((e) => e.id !== req.params.id);
+    storePersistence.writeState({ ...state, serverEvents: next });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'EVENT_DELETED',
+      target: req.params.id,
+      details: `Removed event ${req.params.id}`,
+    });
+    res.json({ ok: true, serverEvents: next });
+  });
+
+  app.put('/api/admin/payment-methods/:id', requireAdminAuth, (req, res) => {
+    const idLower = String(req.params.id || '').toLowerCase();
+    const nameLower = String((req.body as { name?: unknown })?.name || '').toLowerCase();
+    if (
+      idLower.includes('upi') ||
+      idLower.includes('fampay') ||
+      nameLower.includes('upi') ||
+      nameLower.includes('fampay')
+    ) {
+      res.status(400).json({ error: 'UPI and FamPay payment methods are disabled on this store.' });
+      return;
+    }
+    const item: Record<string, unknown> = {
+      ...(req.body as Record<string, unknown>),
+      id: req.params.id,
+    };
+    storePersistence.upsertCollectionItem('paymentMethods', item, 'id');
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'PAYMENT_METHOD_UPDATED',
+      target: String(item.name || req.params.id),
+      details: `Updated gateway (${Boolean(item.enabled) ? 'enabled' : 'disabled'})`,
+    });
+    res.json({ ok: true, item });
+  });
+
+  app.put('/api/admin/site-config', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    state.siteConfig = { ...(req.body as Record<string, unknown>), updatedAt: new Date().toISOString() };
+    storePersistence.writeState(state);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'SERVER_SETTINGS_SAVED',
+      target: 'Server Settings',
+      details: `Updated server IP ${String(state.siteConfig.serverIp || '')}`,
+    });
+    res.json({ ok: true, siteConfig: state.siteConfig });
+  });
+
+  app.put('/api/admin/store-settings', requireAdminAuth, (req, res) => {
+    const body = req.body as Partial<StoreRuntimeSettings>;
+    const state = storePersistence.readState();
+    const current = state.storeSettings || DEFAULT_RUNTIME_SETTINGS;
+    const next: StoreRuntimeSettings = {
+      nprPerInrRate:
+        typeof body.nprPerInrRate === 'number' && body.nprPerInrRate > 0.1
+          ? Math.round(body.nprPerInrRate * 100) / 100
+          : current.nprPerInrRate,
+      maintenanceMode:
+        body.maintenanceMode !== undefined ? Boolean(body.maintenanceMode) : current.maintenanceMode,
+      maintenanceMessage:
+        body.maintenanceMessage !== undefined
+          ? String(body.maintenanceMessage).slice(0, 400)
+          : current.maintenanceMessage,
+      communityGoalLabel:
+        body.communityGoalLabel !== undefined
+          ? String(body.communityGoalLabel).slice(0, 120)
+          : current.communityGoalLabel,
+      communityGoalPercent:
+        typeof body.communityGoalPercent === 'number'
+          ? Math.max(0, Math.min(100, Math.round(body.communityGoalPercent)))
+          : current.communityGoalPercent,
+      autoQueueOnApprove:
+        body.autoQueueOnApprove !== undefined
+          ? Boolean(body.autoQueueOnApprove)
+          : current.autoQueueOnApprove,
+    };
+    storePersistence.writeState({ ...state, storeSettings: next });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'STORE_SETTINGS_UPDATED',
+      target: 'Runtime Settings',
+      details: `NPR Rate: ${next.nprPerInrRate}, Maintenance: ${next.maintenanceMode ? 'ON' : 'OFF'}`,
+    });
+    res.json({ ok: true, storeSettings: next });
+  });
+
+  app.patch('/api/admin/orders/:id', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      status?: string;
+      adminNotes?: string;
+      rejectionReason?: string;
+    };
+    const state = storePersistence.readState();
+    const idx = state.orders.findIndex((o) => String(o.id || '') === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const prevOrder = state.orders[idx] as unknown as OrderItem;
+    const nextStatus = body.status || prevOrder.status;
+    const safeRejection =
+      body.rejectionReason !== undefined
+        ? String(body.rejectionReason).trim().slice(0, 240)
+        : body.adminNotes !== undefined && (nextStatus === 'Rejected' || nextStatus === 'REJECTED')
+          ? String(body.adminNotes).trim().slice(0, 240)
+          : undefined;
+    const updatedOrder: Record<string, unknown> = {
+      ...state.orders[idx],
+      ...(body.status ? { status: body.status } : {}),
+      ...(body.adminNotes !== undefined ? { adminNotes: String(body.adminNotes).trim().slice(0, 400) } : {}),
+      ...(safeRejection !== undefined ? { rejectionReason: safeRejection } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+
+    let nextJobs = state.deliveryJobs || [];
+    let nextLogs = state.deliveryLogs || [];
+    let nextStoreBridgeOrders = state.storebridge_orders || [];
+    let queuedCount = 0;
+
+    if (nextStatus === 'Approved') {
+      if (state.storeSettings?.autoQueueOnApprove ?? true) {
+        const queued = enqueueDeliveriesForOrder({
+          order: updatedOrder as unknown as OrderItem,
+          products: catalogProducts(),
+          existingJobs: nextJobs,
+          existingLogs: nextLogs,
+        });
+        nextJobs = queued.jobs;
+        nextLogs = queued.logs;
+        queuedCount = queued.createdCount;
+        if (queuedCount > 0) {
+          updatedOrder.deliveryStatus = 'Queued';
+        }
+      }
+
+      // Transition existing AWAITING_VERIFICATION StoreBridge order -> PENDING, or enqueue if missing
+      const approvedSb = approveStoreBridgeOrder({
+        orders: nextStoreBridgeOrders,
+        idOrTransactionUuid: String(updatedOrder.id || prevOrder.id),
+      });
+      if (approvedSb.ok) {
+        nextStoreBridgeOrders = approvedSb.orders;
+      } else {
+        try {
+          const commands =
+            Array.isArray(updatedOrder.commands) && updatedOrder.commands.length > 0
+              ? normalizeStoreBridgeCommandList(updatedOrder.commands)
+              : buildCommandsForOrderItems({
+                  order: updatedOrder as unknown as OrderItem,
+                  products: catalogProducts(),
+                });
+          const sbResult = enqueueStoreBridgeOrder({
+            orders: nextStoreBridgeOrders,
+            id: String(updatedOrder.id || prevOrder.id),
+            transactionId:
+              typeof updatedOrder.transaction_id === 'string'
+                ? updatedOrder.transaction_id
+                : typeof updatedOrder.transactionRef === 'string'
+                  ? updatedOrder.transactionRef
+                  : null,
+            player: String(updatedOrder.minecraftUsername || prevOrder.minecraftUsername),
+            userId: prevOrder.userId || null,
+            productId: String(updatedOrder.productId || prevOrder.productId || 'custom'),
+            amountNpr:
+              typeof updatedOrder.amountNpr === 'number' ? updatedOrder.amountNpr : undefined,
+            commands,
+            status: 'PENDING',
+          });
+          nextStoreBridgeOrders = sbResult.orders;
+        } catch (err) {
+          console.warn(
+            `[StoreBridge] Could not queue approved order ${prevOrder.id}:`,
+            err instanceof Error ? err.message : err
+          );
+        }
+      }
+      updatedOrder.deliveryStatus = updatedOrder.deliveryStatus || 'Queued';
+    } else if (nextStatus === 'Rejected' || nextStatus === 'REJECTED') {
+      const rejSb = rejectStoreBridgeOrder({
+        orders: nextStoreBridgeOrders,
+        idOrTransactionUuid: String(updatedOrder.id || prevOrder.id),
+        reason: safeRejection || 'Payment verification rejected by admin.',
+      });
+      if (rejSb.ok) {
+        nextStoreBridgeOrders = rejSb.orders;
+      }
+    }
+
+    state.orders[idx] = updatedOrder;
+    state.deliveryJobs = nextJobs;
+    state.deliveryLogs = nextLogs;
+    state.storebridge_orders = nextStoreBridgeOrders;
+    storePersistence.writeState(state);
+
+    if (prevOrder.userId && body.status && body.status !== prevOrder.status) {
+      const isRejected = body.status === 'Rejected' || body.status === 'REJECTED';
+      storePersistence.pushNotification({
+        userId: prevOrder.userId,
+        title: isRejected
+          ? 'Payment Verification Rejected'
+          : body.status === 'Approved'
+            ? 'Payment Approved — Queued for Delivery'
+            : `Order ${body.status}`,
+        message: isRejected
+          ? `Order ${prevOrder.id} (${prevOrder.productName}) was rejected.${safeRejection ? ` Reason: ${safeRejection}` : ''}`
+          : `Order ${prevOrder.id} (${prevOrder.productName}) is now ${body.status}.${body.status === 'Approved' ? ' Your items are queued for automatic in-game delivery.' : ''}`,
+        category: body.status === 'Delivered' ? 'delivery' : 'payment',
+        linkUrl: '/orders',
+      });
+    }
+
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action:
+        nextStatus === 'Approved'
+          ? 'PAYMENT_APPROVED_QUEUED'
+          : nextStatus === 'Rejected' || nextStatus === 'REJECTED'
+            ? 'PAYMENT_REJECTED'
+            : 'ORDER_STATUS_UPDATED',
+      target: req.params.id,
+      details: `Marked order ${req.params.id} as ${nextStatus}${safeRejection ? ` (${safeRejection})` : ''}${queuedCount > 0 ? ` & queued ${queuedCount} delivery job(s)` : ''}`,
+    });
+    res.json({
+      ok: true,
+      order: updatedOrder,
+      deliveryJobs: nextJobs,
+      deliveryLogs: nextLogs,
+      storebridgeStatus: nextStoreBridgeOrders.find((o) => o.id === req.params.id)?.status || null,
+    });
+  });
+
+  app.post('/api/admin/orders/:id/verify', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const idx = state.orders.findIndex((o) => String(o.id || '') === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const prevOrder = state.orders[idx] as unknown as OrderItem;
+    const note =
+      typeof req.body?.adminNotes === 'string' && req.body.adminNotes.trim()
+        ? req.body.adminNotes.trim().slice(0, 400)
+        : 'eSewa QR payment verified — queued for StoreBridge delivery.';
+    const updatedOrder: Record<string, unknown> = {
+      ...state.orders[idx],
+      status: 'Approved',
+      deliveryStatus: 'Queued',
+      adminNotes: note,
+      updatedAt: new Date().toISOString(),
+    };
+
+    let nextJobs = state.deliveryJobs || [];
+    let nextLogs = state.deliveryLogs || [];
+    let nextStoreBridgeOrders = state.storebridge_orders || [];
+    const queued = enqueueDeliveriesForOrder({
+      order: updatedOrder as unknown as OrderItem,
+      products: catalogProducts(),
+      existingJobs: nextJobs,
+      existingLogs: nextLogs,
+    });
+    nextJobs = queued.jobs;
+    nextLogs = queued.logs;
+
+    const approvedSb = approveStoreBridgeOrder({
+      orders: nextStoreBridgeOrders,
+      idOrTransactionUuid: prevOrder.id,
+    });
+    if (approvedSb.ok) {
+      nextStoreBridgeOrders = approvedSb.orders;
+    } else {
+      const commands =
+        Array.isArray(updatedOrder.commands) && updatedOrder.commands.length > 0
+          ? normalizeStoreBridgeCommandList(updatedOrder.commands)
+          : buildCommandsForOrderItems({
+              order: updatedOrder as unknown as OrderItem,
+              products: catalogProducts(),
+            });
+      nextStoreBridgeOrders = enqueueStoreBridgeOrder({
+        orders: nextStoreBridgeOrders,
+        id: prevOrder.id,
+        transactionId:
+          typeof updatedOrder.transaction_id === 'string'
+            ? updatedOrder.transaction_id
+            : typeof updatedOrder.transactionRef === 'string'
+              ? updatedOrder.transactionRef
+              : null,
+        player: prevOrder.minecraftUsername,
+        userId: prevOrder.userId || null,
+        productId: prevOrder.productId || 'custom',
+        amountNpr: typeof updatedOrder.amountNpr === 'number' ? updatedOrder.amountNpr : undefined,
+        commands,
+        status: 'PENDING',
+      }).orders;
+    }
+
+    state.orders[idx] = updatedOrder;
+    state.deliveryJobs = nextJobs;
+    state.deliveryLogs = nextLogs;
+    state.storebridge_orders = nextStoreBridgeOrders;
+    storePersistence.writeState(state);
+
+    if (prevOrder.userId) {
+      storePersistence.pushNotification({
+        userId: prevOrder.userId,
+        title: 'Payment Approved — Queued for Delivery',
+        message: `Order ${prevOrder.id} (${prevOrder.productName}) was approved and queued for automatic in-game delivery.`,
+        category: 'payment',
+        linkUrl: '/orders',
+      });
+    }
+
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'PAYMENT_APPROVED_QUEUED',
+      target: prevOrder.id,
+      details: `Approved & queued ${prevOrder.minecraftUsername} · ${prevOrder.productName}`,
+    });
+
+    res.json({
+      ok: true,
+      order: updatedOrder,
+      deliveryJobs: nextJobs,
+      deliveryLogs: nextLogs,
+      storebridgeStatus: 'PENDING',
+    });
+  });
+
+  app.post('/api/admin/orders/:id/reject', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const idx = state.orders.findIndex((o) => String(o.id || '') === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const prevOrder = state.orders[idx] as unknown as OrderItem;
+    const rawReason =
+      typeof req.body?.reason === 'string'
+        ? req.body.reason.trim()
+        : typeof req.body?.adminNotes === 'string'
+          ? req.body.adminNotes.trim()
+          : '';
+    const safeReason = rawReason
+      ? rawReason.slice(0, 240)
+      : 'Payment screenshot or transaction ID could not be verified.';
+
+    const updatedOrder: Record<string, unknown> = {
+      ...state.orders[idx],
+      status: 'REJECTED',
+      rejectionReason: safeReason,
+      adminNotes: safeReason,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const rejSb = rejectStoreBridgeOrder({
+      orders: state.storebridge_orders || [],
+      idOrTransactionUuid: prevOrder.id,
+      reason: safeReason,
+    });
+
+    state.orders[idx] = updatedOrder;
+    state.storebridge_orders = rejSb.ok ? rejSb.orders : state.storebridge_orders || [];
+    storePersistence.writeState(state);
+
+    if (prevOrder.userId) {
+      storePersistence.pushNotification({
+        userId: prevOrder.userId,
+        title: 'Payment Verification Rejected',
+        message: `Order ${prevOrder.id} (${prevOrder.productName}) was rejected. Reason: ${safeReason}`,
+        category: 'payment',
+        linkUrl: '/orders',
+      });
+    }
+
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'PAYMENT_REJECTED',
+      target: prevOrder.id,
+      details: `Rejected ${prevOrder.minecraftUsername} · ${prevOrder.productName} (${safeReason})`,
+    });
+
+    res.json({
+      ok: true,
+      order: updatedOrder,
+      storebridgeStatus: rejSb.ok ? 'REJECTED' : null,
+    });
+  });
+
+  // Delivery Queue Admin Actions
+  app.post('/api/admin/orders/:id/enqueue-delivery', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const order = state.orders.find((o) => String(o.id || '') === req.params.id) as unknown as
+      | OrderItem
+      | undefined;
+    if (!order) {
+      res.status(404).json({ error: 'Order not found.' });
+      return;
+    }
+    const enqueued = enqueueDeliveriesForOrder({
+      order,
+      products: catalogProducts(),
+      existingJobs: state.deliveryJobs || [],
+      existingLogs: state.deliveryLogs || [],
+    });
+    storePersistence.writeState({
+      ...state,
+      deliveryJobs: enqueued.jobs,
+      deliveryLogs: enqueued.logs,
+    });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'DELIVERY_QUEUED',
+      target: order.id,
+      details: `Queued ${enqueued.createdCount} delivery job(s) for ${order.minecraftUsername}`,
+    });
+    res.json({
+      ok: true,
+      createdCount: enqueued.createdCount,
+      deliveryJobs: enqueued.jobs,
+      deliveryLogs: enqueued.logs,
+    });
+  });
+
+  app.post('/api/admin/deliveries/:jobId/mark-delivered', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const ack = applyDeliveryAcknowledgement({
+      jobs: state.deliveryJobs || [],
+      logs: state.deliveryLogs || [],
+      jobId: req.params.jobId,
+      success: true,
+      channel: 'manual',
+      message: `Manually confirmed delivered by ${actorOf(req)}`,
+    });
+    if (!ack.updatedJob) {
+      res.status(404).json({ error: 'Delivery job not found.' });
+      return;
+    }
+
+    let nextOrders = [...state.orders];
+    let targetUid = '';
+    if (ack.orderFullyDelivered) {
+      nextOrders = nextOrders.map((o) => {
+        if (String(o.id || '') !== ack.updatedJob!.orderId) return o;
+        targetUid = String(o.userId || '');
+        return {
+          ...o,
+          status: 'Delivered',
+          deliveryStatus: 'Delivered',
+          updatedAt: new Date().toISOString(),
+        };
+      });
+    }
+
+    storePersistence.writeState({
+      ...state,
+      orders: nextOrders,
+      deliveryJobs: ack.jobs,
+      deliveryLogs: ack.logs,
+    });
+
+    if (ack.orderFullyDelivered && targetUid) {
+      storePersistence.pushNotification({
+        userId: targetUid,
+        title: 'Items Delivered In-Game',
+        message: `${ack.updatedJob.productName} has been fulfilled for ${ack.updatedJob.minecraftUsername}.`,
+        category: 'delivery',
+        linkUrl: '/account',
+      });
+    }
+
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'DELIVERY_MANUAL_COMPLETE',
+      target: ack.updatedJob.orderId,
+      details: `Manually marked ${ack.updatedJob.productName} delivered to ${ack.updatedJob.minecraftUsername}`,
+    });
+
+    res.json({
+      ok: true,
+      deliveryJobs: ack.jobs,
+      deliveryLogs: ack.logs,
+      orders: nextOrders,
+    });
+  });
+
+  app.post('/api/admin/deliveries/:jobId/retry', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const jobs = [...(state.deliveryJobs || [])];
+    const idx = jobs.findIndex((j) => j.id === req.params.jobId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Delivery job not found.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    jobs[idx] = {
+      ...jobs[idx],
+      status: 'Queued',
+      attempts: 0,
+      lastError: undefined,
+      updatedAt: now,
+    };
+    const logs = [
+      {
+        id: `dlog_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+        jobId: jobs[idx].id,
+        orderId: jobs[idx].orderId,
+        minecraftUsername: jobs[idx].minecraftUsername,
+        productName: jobs[idx].productName,
+        commands: jobs[idx].commands,
+        outcome: 'queued' as const,
+        channel: 'manual' as const,
+        message: `Re-queued for plugin delivery by ${actorOf(req)}`,
+        createdAt: now,
+      },
+      ...(state.deliveryLogs || []),
+    ].slice(0, 500);
+    storePersistence.writeState({ ...state, deliveryJobs: jobs, deliveryLogs: logs });
+    res.json({ ok: true, deliveryJobs: jobs, deliveryLogs: logs });
+  });
+
+  // Refund Requests Approval / Rejection
+  app.patch('/api/admin/refunds/:id', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as { decision?: 'Approved' | 'Rejected'; adminNote?: string };
+    if (body.decision !== 'Approved' && body.decision !== 'Rejected') {
+      res.status(400).json({ error: 'decision must be Approved or Rejected.' });
+      return;
+    }
+    const state = storePersistence.readState();
+    const list = [...(state.refundRequests || [])];
+    const rIdx = list.findIndex((r) => r.id === req.params.id);
+    if (rIdx === -1) {
+      res.status(404).json({ error: 'Refund request not found.' });
+      return;
+    }
+    const now = new Date().toISOString();
+    const updatedRefund: RefundRequestItem = {
+      ...list[rIdx],
+      status: body.decision,
+      adminNote: body.adminNote ? String(body.adminNote).slice(0, 300) : undefined,
+      updatedAt: now,
+    };
+    list[rIdx] = updatedRefund;
+
+    const nextOrders = state.orders.map((o) =>
+      String(o.id || '') === updatedRefund.orderId
+        ? {
+            ...o,
+            refundStatus: body.decision,
+            ...(body.decision === 'Approved' ? { status: 'Rejected' } : {}),
+            updatedAt: now,
+          }
+        : o
+    );
+
+    storePersistence.writeState({
+      ...state,
+      refundRequests: list,
+      orders: nextOrders,
+    });
+
+    storePersistence.pushNotification({
+      userId: updatedRefund.userId,
+      title: `Refund ${body.decision}`,
+      message: `Your refund request for order ${updatedRefund.orderId} was ${body.decision.toLowerCase()}.${updatedRefund.adminNote ? ` Note: ${updatedRefund.adminNote}` : ''}`,
+      category: 'payment',
+      linkUrl: '/account',
+    });
+
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: `REFUND_${body.decision.toUpperCase()}`,
+      target: updatedRefund.orderId,
+      details: `${body.decision} refund for ${updatedRefund.minecraftUsername} (₹${updatedRefund.amountInr} INR)`,
+    });
+
+    res.json({
+      ok: true,
+      refundRequests: list,
+      orders: nextOrders,
+    });
+  });
+
+  // Server Integration & Secrets Management
+  app.get('/api/admin/integration', requireAdminAuth, (_req, res) => {
+    res.json(buildIntegrationStatus());
+  });
+
+  app.post('/api/admin/integration/rotate-key', requireAdminAuth, (req, res) => {
+    const rotated = secretsManager.rotatePluginKey();
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'PLUGIN_KEY_ROTATED',
+      target: 'Paper 1.21.6 Bridge',
+      details: 'Generated fresh X-Volex-Plugin-Key for Minecraft companion plugin',
+    });
+    res.json({
+      ok: true,
+      newPlaintextKey: rotated.newPlaintextKey,
+      integrationStatus: buildIntegrationStatus(),
+    });
+  });
+
+  app.put('/api/admin/integration/rcon', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as { host?: string; port?: number; password?: string };
+    secretsManager.updateRconConfig(body);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'RCON_SETTINGS_UPDATED',
+      target: 'Server Bridge',
+      details: 'Updated RCON endpoint configuration',
+    });
+    res.json({ ok: true, integrationStatus: buildIntegrationStatus() });
+  });
+
+  // ========================================================================
+  // Admin StoreBridge ("Minecraft Server") Management API
+  // ========================================================================
+  app.get('/api/admin/storebridge/status', requireAdminAuth, (_req, res) => {
+    res.json(buildStoreBridgeStatus());
+  });
+
+  app.post('/api/admin/storebridge/pairing-code', requireAdminAuth, (req, res) => {
+    secretsManager.regeneratePairingCode();
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'STOREBRIDGE_PAIRING_ROTATED',
+      target: 'StoreBridge Plugin',
+      details: 'Generated a fresh secret PAIRING_CODE for X-Pairing-Code authentication',
+    });
+    res.json({ ok: true, ...buildStoreBridgeStatus() });
+  });
+
+  app.patch('/api/admin/storebridge/settings', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as { autoQueueOnUnverifiedOrder?: boolean };
+    const state = storePersistence.readState();
+    const nextMeta = {
+      ...DEFAULT_STOREBRIDGE_META,
+      ...(state.storebridgeMeta || {}),
+      ...(body.autoQueueOnUnverifiedOrder !== undefined
+        ? { autoQueueOnUnverifiedOrder: Boolean(body.autoQueueOnUnverifiedOrder) }
+        : {}),
+    };
+    storePersistence.writeState({ ...state, storebridgeMeta: nextMeta });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'STOREBRIDGE_SETTINGS_UPDATED',
+      target: 'StoreBridge Plugin',
+      details: `Auto-queue unverified checkout orders: ${nextMeta.autoQueueOnUnverifiedOrder ? 'ON' : 'OFF'}`,
+    });
+    res.json({ ok: true, ...buildStoreBridgeStatus() });
+  });
+
+  app.post('/api/admin/storebridge/test-order', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      player?: string;
+      productId?: string;
+      commands?: string[] | string;
+    };
+    const playerCheck = validateMinecraftUsername(String(body.player || ''));
+    if (!playerCheck.valid) {
+      res.status(400).json({ error: playerCheck.error || 'Enter a valid Minecraft username.' });
+      return;
+    }
+
+    const products = catalogProducts();
+    const selectedProd = body.productId
+      ? products.find((p) => p.id === body.productId)
+      : undefined;
+
+    const rawCmds = body.commands
+      ? normalizeStoreBridgeCommandList(body.commands, 24)
+      : selectedProd
+        ? buildCommandsForOrderItems({
+            order: { productId: selectedProd.id, productName: selectedProd.name },
+            products,
+          })
+        : ['say StoreBridge test order received for %player%'];
+
+    if (rawCmds.length === 0) {
+      res.status(400).json({ error: 'Provide at least one command to execute.' });
+      return;
+    }
+
+    const state = storePersistence.readState();
+    const orderId = `ord_test_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+    const result = enqueueStoreBridgeOrder({
+      orders: state.storebridge_orders || [],
+      id: orderId,
+      player: playerCheck.cleaned,
+      productId: selectedProd?.id || 'test-order',
+      commands: rawCmds,
+    });
+
+    storePersistence.writeState({
+      ...state,
+      storebridge_orders: result.orders,
+    });
+
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'STOREBRIDGE_TEST_ORDER',
+      target: result.order.id,
+      details: `Queued test order for ${result.order.player} (${result.order.commands.length} command(s))`,
+    });
+
+    res.status(200).json({
+      ok: true,
+      order: result.order,
+      ...buildStoreBridgeStatus(),
+    });
+  });
+
+  app.delete('/api/admin/storebridge/orders/:id', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const nextOrders = (state.storebridge_orders || []).filter((o) => o.id !== req.params.id);
+    storePersistence.writeState({ ...state, storebridge_orders: nextOrders });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'STOREBRIDGE_ORDER_DELETED',
+      target: req.params.id,
+      details: `Removed StoreBridge queue order ${req.params.id}`,
+    });
+    res.json({ ok: true, ...buildStoreBridgeStatus() });
+  });
+
+  app.delete('/api/admin/storebridge/linked-accounts/:id', requireAdminAuth, (req, res) => {
+    const state = storePersistence.readState();
+    const target = (state.linked_accounts || []).find((a) => a.id === req.params.id);
+    const nextLinks = (state.linked_accounts || []).filter((a) => a.id !== req.params.id);
+    storePersistence.writeState({ ...state, linked_accounts: nextLinks });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'STOREBRIDGE_ACCOUNT_UNLINKED',
+      target: target?.minecraft_username || req.params.id,
+      details: `Unlinked Minecraft account ${target?.minecraft_username || req.params.id}`,
+    });
+    res.json({ ok: true, ...buildStoreBridgeStatus() });
+  });
+
+  // ========================================================================
+  // Admin eSewa (Nepal) Gateway Configuration & Orders API
+  // ========================================================================
+  app.get('/api/admin/esewa/config', requireAdminAuth, (_req, res) => {
+    res.json(buildEsewaAdminStatus());
+  });
+
+  app.post('/api/admin/esewa/config', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as {
+      merchantCode?: string;
+      secretKey?: string;
+      mode?: string;
+    };
+    const merchantCode = typeof body.merchantCode === 'string' ? body.merchantCode.trim() : undefined;
+    const secretKey = typeof body.secretKey === 'string' ? body.secretKey.trim() : undefined;
+    const mode = body.mode !== undefined ? normalizeEsewaMode(body.mode) : undefined;
+
+    if (merchantCode !== undefined && merchantCode && !/^[a-zA-Z0-9_-]{2,80}$/.test(merchantCode)) {
+      res.status(400).json({ error: 'Invalid eSewa merchant code format.' });
+      return;
+    }
+
+    secretsManager.updateEsewaConfig({
+      merchantCode,
+      secretKey,
+      mode,
+    });
+    const status = buildEsewaAdminStatus();
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'ESEWA_CONFIG_UPDATED',
+      target: 'eSewa Gateway',
+      details: `Updated eSewa v2 config (${status.mode} mode, configured: ${status.configured ? 'yes' : 'no'})`,
+    });
+    res.json({ ok: true, ...status });
+  });
+
+  app.get('/api/admin/esewa/orders', requireAdminAuth, (_req, res) => {
+    const state = storePersistence.readState();
+    const orders = (state.storebridge_orders || []).filter(
+      (o) => Boolean(o.transaction_uuid) || typeof o.amount_npr === 'number'
+    );
+    res.json({ orders });
+  });
+
+  // Database Backup & Restore
+  app.get('/api/admin/backup', requireAdminAuth, (req, res) => {
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'BACKUP_EXPORTED',
+      target: 'Store Database',
+      details: 'Exported full JSON snapshot of store state',
+    });
+    res.json(storePersistence.exportBackupPayload());
+  });
+
+  app.post('/api/admin/backup/restore', requireAdminAuth, (req, res) => {
+    try {
+      storePersistence.importBackupPayload(req.body);
+      storePersistence.appendActivityLog({
+        actorEmail: actorOf(req),
+        action: 'BACKUP_RESTORED',
+        target: 'Store Database',
+        details: 'Restored store state from uploaded JSON backup',
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Invalid backup payload.',
+      });
+    }
+  });
+
+  app.patch('/api/admin/users/:uid/status', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as { status?: 'Active' | 'Suspended' };
+    if (body.status !== 'Active' && body.status !== 'Suspended') {
+      res.status(400).json({ error: 'Status must be Active or Suspended.' });
+      return;
+    }
+    const state = storePersistence.readState();
+    const idx = state.users.findIndex((u) => String(u.uid || '') === req.params.uid);
+    if (idx === -1) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    state.users[idx] = {
+      ...state.users[idx],
+      status: body.status,
+      updatedAt: new Date().toISOString(),
+    };
+    storePersistence.writeState(state);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'USER_STATUS_CHANGED',
+      target: String(state.users[idx].email || req.params.uid),
+      details: `Set player account status to ${body.status}`,
+    });
+    res.json({ ok: true, user: state.users[idx] });
+  });
+
+  app.put('/api/admin/staff/:id', requireAdminAuth, (req, res) => {
+    const item: Record<string, unknown> = {
+      ...(req.body as Record<string, unknown>),
+      id: req.params.id,
+    };
+    storePersistence.upsertCollectionItem('staff', item, 'id');
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'STAFF_SAVED',
+      target: String(item.name || req.params.id),
+      details: `Saved staff profile (${String(item.role || '')})`,
+    });
+    res.json({ ok: true, item });
+  });
+
+  app.delete('/api/admin/staff/:id', requireAdminAuth, (req, res) => {
+    storePersistence.deleteCollectionItem('staff', req.params.id);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'STAFF_DELETED',
+      target: req.params.id,
+      details: `Removed staff profile ${req.params.id}`,
+    });
+    res.json({ ok: true });
+  });
+
+  app.put('/api/admin/wiki/:id', requireAdminAuth, (req, res) => {
+    const item: Record<string, unknown> = {
+      ...(req.body as Record<string, unknown>),
+      id: req.params.id,
+    };
+    storePersistence.upsertCollectionItem('wikiArticles', item, 'id');
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'WIKI_SAVED',
+      target: String(item.title || req.params.id),
+      details: `Saved wiki guide (${req.params.id})`,
+    });
+    res.json({ ok: true, item });
+  });
+
+  app.delete('/api/admin/wiki/:id', requireAdminAuth, (req, res) => {
+    storePersistence.deleteCollectionItem('wikiArticles', req.params.id);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'WIKI_DELETED',
+      target: req.params.id,
+      details: `Deleted wiki guide ${req.params.id}`,
+    });
+    res.json({ ok: true });
+  });
+
+  app.put('/api/admin/rules/:id', requireAdminAuth, (req, res) => {
+    const item: Record<string, unknown> = {
+      ...(req.body as Record<string, unknown>),
+      id: req.params.id,
+    };
+    storePersistence.upsertCollectionItem('rules', item, 'id');
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'RULE_SAVED',
+      target: String(item.title || req.params.id),
+      details: `Saved server rule (${req.params.id})`,
+    });
+    res.json({ ok: true, item });
+  });
+
+  app.delete('/api/admin/rules/:id', requireAdminAuth, (req, res) => {
+    storePersistence.deleteCollectionItem('rules', req.params.id);
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'RULE_DELETED',
+      target: req.params.id,
+      details: `Deleted server rule ${req.params.id}`,
+    });
+    res.json({ ok: true });
+  });
+
+  app.patch('/api/admin/tickets/:id', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as { status?: string; adminReply?: string };
+    const state = storePersistence.readState();
+    const idx = state.supportTickets.findIndex((t) => String(t.id || '') === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Ticket not found.' });
+      return;
+    }
+    const existing = state.supportTickets[idx];
+    state.supportTickets[idx] = {
+      ...existing,
+      ...(body.status ? { status: body.status } : {}),
+      ...(body.adminReply !== undefined ? { adminReply: body.adminReply } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    storePersistence.writeState(state);
+
+    if (typeof existing.userId === 'string' && existing.userId) {
+      storePersistence.pushNotification({
+        userId: existing.userId,
+        title: `Support Ticket Updated`,
+        message: `Ticket "${String(existing.subject || existing.id)}" is now ${body.status || existing.status}.`,
+        category: 'support',
+        linkUrl: '/support',
+      });
+    }
+
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'TICKET_UPDATED',
+      target: req.params.id,
+      details: `Updated ticket ${req.params.id} to ${body.status || state.supportTickets[idx].status}`,
+    });
+    res.json({ ok: true, ticket: state.supportTickets[idx] });
+  });
+
+  app.post('/api/admin/seed-defaults', requireAdminAuth, (req, res) => {
+    const body = (req.body || {}) as Record<string, unknown>;
+    const state = storePersistence.readState();
+    storePersistence.writeState({
+      ...state,
+      siteConfig: (body.siteConfig as Record<string, unknown>) || state.siteConfig,
+      categories: Array.isArray(body.categories) ? body.categories : state.categories,
+      products: Array.isArray(body.products) ? body.products : state.products,
+      paymentMethods: Array.isArray(body.paymentMethods) ? body.paymentMethods : state.paymentMethods,
+      staff: Array.isArray(body.staff) ? body.staff : state.staff,
+      wikiArticles: Array.isArray(body.wikiArticles) ? body.wikiArticles : state.wikiArticles,
+      rules: Array.isArray(body.rules) ? body.rules : state.rules,
+    });
+    storePersistence.appendActivityLog({
+      actorEmail: actorOf(req),
+      action: 'DEFAULTS_SYNCED',
+      target: 'Catalog & Content',
+      details: 'Synchronized default VOLEXMC store catalog and rules',
+    });
+    res.json({ ok: true });
+  });
+
+  if (!IS_PROD) {
+    const { createServer } = await import('vite');
+    const vite = await createServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      const indexPath = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexPath)) {
+        res.sendFile(indexPath);
+      } else {
+        res.status(404).send('Build output not found. Run npm run build first.');
+      }
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`VOLEXMC server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start VOLEXMC server:', err);
+  process.exit(1);
+});
