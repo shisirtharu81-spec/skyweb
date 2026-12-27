@@ -35,7 +35,6 @@ export function VillagerHelper() {
   const [visible, setVisible] = useState(false);
   const [step, setStep] = useState(0);
   const [soundOn, setSoundOn] = useState(true);
-  const [hasStarted, setHasStarted] = useState(false);
 
   useEffect(() => {
     if (location.pathname.startsWith('/admin')) return;
@@ -66,7 +65,6 @@ export function VillagerHelper() {
 
   const openGuide = () => {
     setVisible(true);
-    setHasStarted(true);
     window.localStorage.setItem('skyverse-villager-seen', '1');
     speak(current.text);
   };
@@ -74,7 +72,6 @@ export function VillagerHelper() {
   const next = () => {
     const nextStep = Math.min(step + 1, guide.length - 1);
     setStep(nextStep);
-    setHasStarted(true);
     speak(guide[nextStep].text);
   };
 
@@ -105,7 +102,7 @@ export function VillagerHelper() {
           </div>
         </section>
       )}
-      <button onClick={visible ? close : openGuide} className="group flex items-end gap-2 rounded-2xl border border-violet-400/30 bg-[#17172b]/90 px-2 pb-1 pt-1 shadow-[0_8px_30px_rgba(0,0,0,.4)] transition hover:-translate-y-1 hover:border-violet-300/70" aria-label="Open Skyverse villager helper">
+      <button onClick={visible ? () => speak(current.text) : openGuide} className="group flex items-end gap-2 rounded-2xl border border-violet-400/30 bg-[#17172b]/90 px-2 pb-1 pt-1 shadow-[0_8px_30px_rgba(0,0,0,.4)] transition hover:-translate-y-1 hover:border-violet-300/70" aria-label="Open Skyverse villager helper">
         <VillagerAvatar />
         <span className="mb-3 rounded-lg bg-violet-600 px-2 py-1 text-[10px] font-bold text-white shadow-lg">{visible ? 'Need help?' : 'Guide me!'}</span>
       </button>
