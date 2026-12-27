@@ -13,6 +13,7 @@ import { Footer } from './components/Footer';
 import { CartDrawer } from './components/CartDrawer';
 import { ProductDetailModal } from './components/ProductDetailModal';
 import { PurchaseModal } from './components/PurchaseModal';
+import { VillagerHelper } from './components/VillagerHelper';
 
 import { HomePage } from './pages/HomePage';
 import { StorePage } from './pages/StorePage';
@@ -202,6 +203,7 @@ function ThemedAppShell() {
       <CartDrawer />
       <ProductDetailModal />
       <PurchaseModal />
+      <VillagerHelper />
     </div>
   );
 }
