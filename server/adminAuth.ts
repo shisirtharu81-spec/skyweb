@@ -460,3 +460,345 @@ export function createAdminAuthManager(options?: {
     checkRateLimit,
   };
 }
+
+/**
+ * Firestore-backed Admin Auth manager eliminating `.data/admin-auth.json` and
+ * `.data/session-secret.key` so admin credentials and sessions survive restarts
+ * and redeployments.
+ */
+export function createFirestoreAdminAuthManager(
+  db: import('firebase-admin/firestore').Firestore,
+  options?: {
+    sessionSecret?: string;
+    envEmail?: string;
+    envPassword?: string;
+    now?: () => number;
+  }
+) {
+  const adminsCol = db.collection('adminAuth');
+  const sessionSecretRef = db.collection('serverMeta').doc('sessionSecret');
+  const nowFn = options?.now || (() => Date.now());
+  const rateLimits = new Map<string, RateLimitEntry>();
+  let cachedSessionSecret: string | null = null;
+
+  async function resolveSessionSecret(): Promise<string> {
+    const envSecret = (options?.sessionSecret ?? process.env.SESSION_SECRET ?? '').trim();
+    if (envSecret.length >= 16) {
+      return envSecret;
+    }
+    if (cachedSessionSecret) return cachedSessionSecret;
+    const snap = await sessionSecretRef.get();
+    if (snap.exists) {
+      const stored = String((snap.data() as { value?: unknown })?.value || '').trim();
+      if (stored.length >= 32) {
+        cachedSessionSecret = stored;
+        return stored;
+      }
+    }
+    const generated = crypto.randomBytes(48).toString('hex');
+    await sessionSecretRef.set({ value: generated, updatedAt: new Date(nowFn()).toISOString() });
+    cachedSessionSecret = generated;
+    return generated;
+  }
+
+  async function readAdmins(): Promise<AdminAccountRecord[]> {
+    const snap = await adminsCol.limit(50).get();
+    return snap.docs.map((d) => d.data() as AdminAccountRecord);
+  }
+
+  async function bootstrapInitialAdminIfEmpty(): Promise<{
+    bootstrapped: boolean;
+    hasAdmin: boolean;
+  }> {
+    const admins = await readAdmins();
+    const envEmail = (options?.envEmail ?? process.env.ADMIN_EMAIL ?? '').trim().toLowerCase();
+    const envPassword = (options?.envPassword ?? process.env.ADMIN_PASSWORD ?? '').trim();
+
+    if (admins.length > 0) {
+      if (
+        envEmail &&
+        envPassword &&
+        !admins.some((a) => a.email.toLowerCase() === envEmail)
+      ) {
+        const timestamp = new Date(nowFn()).toISOString();
+        const passwordHash = await bcrypt.hash(envPassword, BCRYPT_ROUNDS);
+        const username = envEmail.includes('@') ? envEmail.split('@')[0] : envEmail;
+        const record: AdminAccountRecord = {
+          id: `adm_${crypto.randomBytes(6).toString('hex')}`,
+          email: envEmail,
+          username: username || 'admin',
+          passwordHash,
+          role: 'admin',
+          mustChangePassword: true,
+          tokenVersion: 1,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        };
+        await adminsCol.doc(record.id).set(record);
+        return { bootstrapped: true, hasAdmin: true };
+      }
+      return { bootstrapped: false, hasAdmin: true };
+    }
+
+    if (!envEmail || !envPassword) {
+      return { bootstrapped: false, hasAdmin: false };
+    }
+
+    const timestamp = new Date(nowFn()).toISOString();
+    const passwordHash = await bcrypt.hash(envPassword, BCRYPT_ROUNDS);
+    const username = envEmail.includes('@') ? envEmail.split('@')[0] : envEmail;
+
+    const record: AdminAccountRecord = {
+      id: `adm_${crypto.randomBytes(6).toString('hex')}`,
+      email: envEmail,
+      username: username || 'admin',
+      passwordHash,
+      role: 'admin',
+      mustChangePassword: true,
+      tokenVersion: 1,
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    };
+
+    await adminsCol.doc(record.id).set(record);
+    return { bootstrapped: true, hasAdmin: true };
+  }
+
+  async function hasConfiguredAdmin(): Promise<boolean> {
+    const res = await bootstrapInitialAdminIfEmpty();
+    return res.hasAdmin;
+  }
+
+  function checkRateLimit(clientKey: string): {
+    allowed: boolean;
+    retryAfterSeconds: number;
+  } {
+    const now = nowFn();
+    const entry = rateLimits.get(clientKey);
+    if (!entry) return { allowed: true, retryAfterSeconds: 0 };
+    if (entry.blockedUntil > now) {
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((entry.blockedUntil - now) / 1000)),
+      };
+    }
+    if (now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
+      rateLimits.delete(clientKey);
+      return { allowed: true, retryAfterSeconds: 0 };
+    }
+    return { allowed: true, retryAfterSeconds: 0 };
+  }
+
+  function recordFailedAttempt(clientKey: string): void {
+    const now = nowFn();
+    const existing = rateLimits.get(clientKey);
+    if (!existing || now - existing.windowStart > RATE_LIMIT_WINDOW_MS) {
+      rateLimits.set(clientKey, { failures: 1, windowStart: now, blockedUntil: 0 });
+      return;
+    }
+    const nextFailures = existing.failures + 1;
+    rateLimits.set(clientKey, {
+      failures: nextFailures,
+      windowStart: existing.windowStart,
+      blockedUntil: nextFailures >= RATE_LIMIT_MAX_ATTEMPTS ? now + RATE_LIMIT_WINDOW_MS : 0,
+    });
+  }
+
+  function clearRateLimit(clientKey: string): void {
+    rateLimits.delete(clientKey);
+  }
+
+  async function signSessionToken(record: AdminAccountRecord, rememberMe: boolean): Promise<{
+    token: string;
+    maxAgeSeconds: number;
+  }> {
+    const now = nowFn();
+    const ttlMs = rememberMe ? REMEMBER_SESSION_MS : SHORT_SESSION_MS;
+    const payload: AdminSessionPayload = {
+      sub: record.id,
+      email: record.email,
+      username: record.username,
+      role: record.role,
+      tokenVersion: record.tokenVersion,
+      iat: now,
+      exp: now + ttlMs,
+    };
+    const encodedPayload = base64UrlEncode(JSON.stringify(payload));
+    const secret = await resolveSessionSecret();
+    const signature = base64UrlEncode(
+      crypto.createHmac('sha256', secret).update(encodedPayload).digest()
+    );
+    return {
+      token: `${encodedPayload}.${signature}`,
+      maxAgeSeconds: Math.floor(ttlMs / 1000),
+    };
+  }
+
+  async function verifySessionToken(token: string | undefined): Promise<SafeAdminUser | null> {
+    if (!token || !token.includes('.')) return null;
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [encodedPayload, providedSig] = parts;
+    if (!encodedPayload || !providedSig) return null;
+
+    const secret = await resolveSessionSecret();
+    const expectedSig = base64UrlEncode(
+      crypto.createHmac('sha256', secret).update(encodedPayload).digest()
+    );
+
+    const a = Buffer.from(providedSig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return null;
+    }
+
+    try {
+      const payload = JSON.parse(base64UrlDecode(encodedPayload)) as AdminSessionPayload;
+      if (payload.role !== 'admin' || typeof payload.exp !== 'number') return null;
+      if (nowFn() >= payload.exp) return null;
+      const docSnap = await adminsCol.doc(payload.sub).get();
+      if (!docSnap.exists) return null;
+      const admin = docSnap.data() as AdminAccountRecord;
+      if (admin.tokenVersion !== payload.tokenVersion) return null;
+      return toSafeAdminUser(admin);
+    } catch {
+      return null;
+    }
+  }
+
+  async function authenticate(params: {
+    identifier: string;
+    password: string;
+    rememberMe?: boolean;
+    clientKey: string;
+  }): Promise<
+    | { ok: true; admin: SafeAdminUser; token: string; maxAgeSeconds: number }
+    | { ok: false; status: number; error: string; retryAfterSeconds?: number; setupRequired?: boolean }
+  > {
+    const hasAdmin = await hasConfiguredAdmin();
+    if (!hasAdmin) {
+      return {
+        ok: false,
+        status: 503,
+        setupRequired: true,
+        error:
+          'Admin credentials are not configured. Set ADMIN_EMAIL and ADMIN_PASSWORD in your environment before signing in.',
+      };
+    }
+
+    const rate = checkRateLimit(params.clientKey);
+    if (!rate.allowed) {
+      return {
+        ok: false,
+        status: 429,
+        retryAfterSeconds: rate.retryAfterSeconds,
+        error: `Too many failed login attempts. Try again in ${rate.retryAfterSeconds}s.`,
+      };
+    }
+
+    const idClean = params.identifier.trim().toLowerCase();
+    const pwd = params.password;
+    if (!idClean || !pwd) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Email or username and password are required.',
+      };
+    }
+
+    const admins = await readAdmins();
+    const matched = admins.find(
+      (a) => a.email.toLowerCase() === idClean || a.username.toLowerCase() === idClean
+    );
+    const passwordValid = matched ? await bcrypt.compare(pwd, matched.passwordHash) : false;
+
+    if (!matched || !passwordValid) {
+      recordFailedAttempt(params.clientKey);
+      return { ok: false, status: 401, error: 'Invalid administrator credentials.' };
+    }
+
+    clearRateLimit(params.clientKey);
+    const { token, maxAgeSeconds } = await signSessionToken(matched, Boolean(params.rememberMe));
+    return {
+      ok: true,
+      admin: toSafeAdminUser(matched),
+      token,
+      maxAgeSeconds,
+    };
+  }
+
+  async function changePassword(params: {
+    adminId: string;
+    currentPassword: string;
+    newPassword: string;
+  }): Promise<
+    | { ok: true; admin: SafeAdminUser; token: string; maxAgeSeconds: number }
+    | { ok: false; status: number; error: string }
+  > {
+    const newPwd = params.newPassword.trim();
+    if (newPwd.length < 8) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'New password must be at least 8 characters long.',
+      };
+    }
+
+    const docSnap = await adminsCol.doc(params.adminId).get();
+    if (!docSnap.exists) {
+      return { ok: false, status: 404, error: 'Administrator account not found.' };
+    }
+
+    const target = docSnap.data() as AdminAccountRecord;
+    const matchesCurrent = await bcrypt.compare(params.currentPassword, target.passwordHash);
+    if (!matchesCurrent) {
+      return { ok: false, status: 401, error: 'Current password is incorrect.' };
+    }
+    if (params.currentPassword === newPwd) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'New password must be different from your current password.',
+      };
+    }
+
+    const updated: AdminAccountRecord = {
+      ...target,
+      passwordHash: await bcrypt.hash(newPwd, BCRYPT_ROUNDS),
+      mustChangePassword: false,
+      tokenVersion: target.tokenVersion + 1,
+      updatedAt: new Date(nowFn()).toISOString(),
+    };
+    await adminsCol.doc(updated.id).set(updated);
+
+    const { token, maxAgeSeconds } = await signSessionToken(updated, true);
+    return {
+      ok: true,
+      admin: toSafeAdminUser(updated),
+      token,
+      maxAgeSeconds,
+    };
+  }
+
+  async function revokeAdminSession(adminId: string): Promise<void> {
+    const ref = adminsCol.doc(adminId);
+    const snap = await ref.get();
+    if (!snap.exists) return;
+    const target = snap.data() as AdminAccountRecord;
+    await ref.set({
+      ...target,
+      tokenVersion: target.tokenVersion + 1,
+      updatedAt: new Date(nowFn()).toISOString(),
+    });
+  }
+
+  return {
+    hasConfiguredAdmin,
+    bootstrapInitialAdminIfEmpty,
+    authenticate,
+    verifySessionToken,
+    changePassword,
+    revokeAdminSession,
+    checkRateLimit,
+  };
+}

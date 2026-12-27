@@ -125,7 +125,7 @@ function AnimatedRouteShell() {
 }
 
 function ThemedAppShell() {
-  const { publishedWebsite } = useStore();
+  const { publishedWebsite, storeError, retryStoreLoad } = useStore();
   const location = useLocation();
 
   const isAdminPanelRoute =
@@ -188,6 +188,22 @@ function ThemedAppShell() {
 
       <div className="relative z-10 flex-1 flex flex-col">
         {!isAdminPanelRoute && <Navbar />}
+
+        {storeError && (
+          <div
+            role="alert"
+            className="mx-auto mt-3 w-[calc(100%-2rem)] max-w-5xl rounded-xl border border-amber-500/40 bg-amber-950/70 px-4 py-3 text-sm text-amber-100 backdrop-blur flex flex-wrap items-center justify-between gap-3"
+          >
+            <span>{storeError}</span>
+            <button
+              type="button"
+              onClick={() => void retryStoreLoad()}
+              className="rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 transition"
+            >
+              Retry
+            </button>
+          </div>
+        )}
 
         <AnimatedRouteShell />
 

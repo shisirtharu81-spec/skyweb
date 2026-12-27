@@ -223,6 +223,172 @@ export function createSecretsManager(dataDir?: string) {
   };
 }
 
+/**
+ * Firestore-backed secrets manager eliminating `.data/server-secrets.json`.
+ * Environment variables always take precedence over stored values.
+ */
+export function createFirestoreSecretsManager(db: import('firebase-admin/firestore').Firestore) {
+  const docRef = db.collection('serverMeta').doc('secrets');
+
+  function buildFromEnvAndStored(parsed: Partial<ServerIntegrationSecrets>): {
+    secrets: ServerIntegrationSecrets;
+    needsPersist: boolean;
+  } {
+    const envKey = (process.env.MINECRAFT_PLUGIN_API_KEY || '').trim();
+    const envPairing = (process.env.PAIRING_CODE || '').trim();
+    const envEsewaMerchant = (process.env.ESEWA_MERCHANT_CODE || '').trim();
+    const envEsewaSecret = (process.env.ESEWA_SECRET_KEY || '').trim();
+    const envEsewaModeRaw = String(process.env.ESEWA_MODE || '').trim().toLowerCase();
+
+    const storedPluginKey = typeof parsed.pluginApiKey === 'string' ? parsed.pluginApiKey.trim() : '';
+    const storedPairing = typeof parsed.pairingCode === 'string' ? parsed.pairingCode.trim() : '';
+
+    const pluginApiKey =
+      envKey || storedPluginKey || `vlx_live_${crypto.randomBytes(20).toString('hex')}`;
+    const pairingCode = envPairing || storedPairing || generatePairingCode();
+    const esewaMode: 'sandbox' | 'production' =
+      envEsewaModeRaw === 'production' || envEsewaModeRaw === 'sandbox'
+        ? envEsewaModeRaw
+        : parsed.esewaMode === 'production'
+          ? 'production'
+          : 'sandbox';
+
+    const secrets: ServerIntegrationSecrets = {
+      pluginApiKey,
+      pairingCode,
+      esewaMerchantCode:
+        envEsewaMerchant ||
+        (typeof parsed.esewaMerchantCode === 'string' ? parsed.esewaMerchantCode.trim() : ''),
+      esewaSecretKey:
+        envEsewaSecret ||
+        (typeof parsed.esewaSecretKey === 'string' ? parsed.esewaSecretKey.trim() : ''),
+      esewaMode,
+      rconHost: typeof parsed.rconHost === 'string' ? parsed.rconHost : '',
+      rconPort: typeof parsed.rconPort === 'number' && parsed.rconPort > 0 ? parsed.rconPort : 25575,
+      rconPassword: typeof parsed.rconPassword === 'string' ? parsed.rconPassword : '',
+      updatedAt:
+        typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    };
+
+    const needsPersist = (!storedPluginKey && !envKey) || (!storedPairing && !envPairing);
+    return { secrets, needsPersist };
+  }
+
+  async function readSecrets(): Promise<ServerIntegrationSecrets> {
+    const snap = await docRef.get();
+    const parsed = snap.exists ? (snap.data() as Partial<ServerIntegrationSecrets>) : {};
+    const { secrets, needsPersist } = buildFromEnvAndStored(parsed);
+    if (!snap.exists || needsPersist) {
+      await writeSecrets(secrets);
+    }
+    return secrets;
+  }
+
+  async function writeSecrets(
+    next: ServerIntegrationSecrets
+  ): Promise<ServerIntegrationSecrets> {
+    const payload: ServerIntegrationSecrets = {
+      ...next,
+      updatedAt: new Date().toISOString(),
+    };
+    await docRef.set(payload);
+    return payload;
+  }
+
+  async function rotatePluginKey(): Promise<{ maskedKey: string; newPlaintextKey: string }> {
+    const current = await readSecrets();
+    const newPlaintextKey = `vlx_live_${crypto.randomBytes(20).toString('hex')}`;
+    await writeSecrets({ ...current, pluginApiKey: newPlaintextKey });
+    return {
+      maskedKey: maskSecret(newPlaintextKey, 6),
+      newPlaintextKey,
+    };
+  }
+
+  async function regeneratePairingCode(): Promise<{
+    pairingCode: string;
+    maskedPairingCode: string;
+  }> {
+    const current = await readSecrets();
+    const pairingCode = generatePairingCode();
+    await writeSecrets({ ...current, pairingCode });
+    return {
+      pairingCode,
+      maskedPairingCode: maskSecret(pairingCode, 6),
+    };
+  }
+
+  async function updateRconConfig(params: { host?: string; port?: number; password?: string }) {
+    const current = await readSecrets();
+    const updated = await writeSecrets({
+      ...current,
+      ...(params.host !== undefined ? { rconHost: params.host.trim().slice(0, 120) } : {}),
+      ...(params.port !== undefined && Number.isFinite(params.port)
+        ? { rconPort: Math.max(1, Math.min(65535, Math.round(params.port))) }
+        : {}),
+      ...(params.password !== undefined && params.password.trim().length > 0
+        ? { rconPassword: params.password.trim() }
+        : {}),
+    });
+    return {
+      rconConfigured: Boolean(updated.rconHost && updated.rconPassword),
+      rconHostMasked: updated.rconHost ? maskSecret(updated.rconHost, 4) : 'Not configured',
+      rconPort: updated.rconPort,
+    };
+  }
+
+  async function updateEsewaConfig(params: {
+    merchantCode?: string;
+    secretKey?: string;
+    mode?: 'sandbox' | 'production';
+  }) {
+    const current = await readSecrets();
+    const updated = await writeSecrets({
+      ...current,
+      ...(params.merchantCode !== undefined
+        ? { esewaMerchantCode: params.merchantCode.trim().slice(0, 80) }
+        : {}),
+      ...(params.secretKey !== undefined && params.secretKey.trim().length > 0
+        ? { esewaSecretKey: params.secretKey.trim().slice(0, 256) }
+        : {}),
+      ...(params.mode !== undefined
+        ? { esewaMode: params.mode === 'production' ? 'production' : 'sandbox' }
+        : {}),
+    });
+    return {
+      configured: Boolean(updated.esewaMerchantCode && updated.esewaSecretKey),
+      merchantCode: updated.esewaMerchantCode,
+      merchantCodeMasked: updated.esewaMerchantCode
+        ? maskSecret(updated.esewaMerchantCode, 4)
+        : 'Not configured',
+      secretConfigured: Boolean(updated.esewaSecretKey),
+      mode: updated.esewaMode,
+    };
+  }
+
+  async function getEsewaConfig() {
+    const s = await readSecrets();
+    return {
+      merchantCode: s.esewaMerchantCode,
+      secretKey: s.esewaSecretKey,
+      mode: s.esewaMode,
+    };
+  }
+
+  return {
+    readSecrets,
+    rotatePluginKey,
+    regeneratePairingCode,
+    updateRconConfig,
+    updateEsewaConfig,
+    getEsewaConfig,
+    verifyPluginKey: async (provided: string | undefined) =>
+      verifyTimingSafeKey(provided, (await readSecrets()).pluginApiKey),
+    verifyPairingCode: async (provided: string | undefined) =>
+      verifyTimingSafeKey(provided, (await readSecrets()).pairingCode),
+  };
+}
+
 export function enqueueDeliveriesForOrder(params: {
   order: OrderItem;
   products: ProductItem[];

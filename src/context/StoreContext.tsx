@@ -140,6 +140,10 @@ interface StoreContextValue {
   playerFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   adminFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
+  storeLoading: boolean;
+  storeError: string | null;
+  retryStoreLoad: () => Promise<void>;
+
   siteConfig: SiteConfig;
   publishedWebsite: WebsiteEditorConfig;
   websiteDraft: WebsiteEditorConfig;
@@ -320,6 +324,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [adminAuthChecked, setAdminAuthChecked] = useState(false);
   const [adminAuthStatus, setAdminAuthStatus] = useState<AdminAuthStatus | null>(null);
 
+  const [storeLoading, setStoreLoading] = useState(true);
+  const [storeError, setStoreError] = useState<string | null>(null);
+
   const [siteConfig, setSiteConfig] = useState<SiteConfig>(DEFAULT_SITE_CONFIG);
   const [publishedWebsite, setPublishedWebsite] = useState<WebsiteEditorConfig>(DEFAULT_WEBSITE_CONFIG);
   const [websiteDraft, setWebsiteDraft] = useState<WebsiteEditorConfig>(DEFAULT_WEBSITE_CONFIG);
@@ -410,12 +417,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [cartItems]);
 
   useEffect(() => {
+    // Signed-in wishlists persist in Firestore keyed by Supabase user.id;
+    // keep localStorage strictly for guest browsing convenience.
+    if (user) return;
     try {
       window.localStorage.setItem(WISHLIST_STORAGE_KEY, JSON.stringify(wishlistIds));
     } catch {
       // ignore storage quota errors
     }
-  }, [wishlistIds]);
+  }, [wishlistIds, user]);
 
   const playerFetch = useCallback(
     async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
@@ -485,9 +495,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [adminFetch]);
 
   const hydratePublicOverrides = useCallback(async () => {
+    setStoreLoading(true);
     try {
       const res = await fetch('/api/store/public');
-      if (!res.ok) return;
+      if (!res.ok) {
+        const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
+        setStoreError(
+          errPayload.error ||
+            'Unable to load live store data from Firestore. No defaults were written.'
+        );
+        return;
+      }
       const data = (await res.json()) as {
         siteConfig?: SiteConfig | null;
         websitePublished?: Partial<WebsiteEditorConfig> | null;
@@ -502,6 +520,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         storeSettings?: StoreRuntimeSettings | null;
         recentPurchases?: RecentPurchasePublicItem[] | null;
       };
+      setStoreError(null);
       if (data.siteConfig) setSiteConfig({ ...DEFAULT_SITE_CONFIG, ...data.siteConfig });
       if (data.websitePublished) {
         setPublishedWebsite(sanitizeWebsiteConfig(data.websitePublished));
@@ -521,22 +540,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           })
         );
       }
-      if (Array.isArray(data.categories) && data.categories.length > 0) {
+      if (Array.isArray(data.categories)) {
         setCategories([...data.categories].sort((a, b) => a.sortOrder - b.sortOrder));
       }
-      if (Array.isArray(data.products) && data.products.length > 0) {
+      if (Array.isArray(data.products)) {
         setProducts([...data.products].sort((a, b) => a.featuredOrder - b.featuredOrder));
       }
-      if (Array.isArray(data.paymentMethods) && data.paymentMethods.length > 0) {
+      if (Array.isArray(data.paymentMethods)) {
         setPaymentMethods([...data.paymentMethods].sort((a, b) => a.sortOrder - b.sortOrder));
       }
-      if (Array.isArray(data.staff) && data.staff.length > 0) {
+      if (Array.isArray(data.staff)) {
         setStaff([...data.staff].sort((a, b) => a.sortOrder - b.sortOrder));
       }
-      if (Array.isArray(data.wikiArticles) && data.wikiArticles.length > 0) {
+      if (Array.isArray(data.wikiArticles)) {
         setWikiArticles([...data.wikiArticles].sort((a, b) => a.sortOrder - b.sortOrder));
       }
-      if (Array.isArray(data.rules) && data.rules.length > 0) {
+      if (Array.isArray(data.rules)) {
         setRules([...data.rules].sort((a, b) => a.sortOrder - b.sortOrder));
       }
       if (Array.isArray(data.announcements)) {
@@ -552,7 +571,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setRecentPurchases(data.recentPurchases);
       }
     } catch {
-      // keep existing state
+      setStoreError(
+        'Could not connect to the store database. Showing last loaded state without overwriting data.'
+      );
+    } finally {
+      setStoreLoading(false);
     }
   }, []);
 
@@ -2311,6 +2334,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     changeAdminPassword,
     playerFetch,
     adminFetch,
+    storeLoading,
+    storeError,
+    retryStoreLoad: hydratePublicOverrides,
     siteConfig,
     publishedWebsite,
     websiteDraft,

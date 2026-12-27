@@ -6,16 +6,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ADMIN_SESSION_COOKIE_NAME,
-  createAdminAuthManager,
+  createFirestoreAdminAuthManager,
   type SafeAdminUser,
 } from './server/adminAuth.ts';
 import {
   applyDeliveryAcknowledgement,
   claimQueuedDeliveries,
-  createSecretsManager,
+  createFirestoreSecretsManager,
   enqueueDeliveriesForOrder,
   maskSecret,
 } from './server/deliveryEngine.ts';
+import {
+  formatDatabaseError,
+  getFirebaseAdminConfig,
+  getFirebaseAdminDb,
+} from './server/firebaseAdmin.ts';
+import { createFirestoreStorePersistence } from './server/firestoreStore.ts';
 import {
   createRbacMiddleware,
   extractBearerToken,
@@ -50,8 +56,8 @@ import {
   rejectStoreBridgeOrder,
   verifyAuthCodeAndLink,
 } from './server/storeBridge.ts';
-import { createStoreStatePersistence } from './server/storeState.ts';
-import { DEFAULT_PRODUCTS, DEFAULT_RUNTIME_SETTINGS } from './src/data/seedData.ts';
+import type { PersistedStoreState } from './server/storeState.ts';
+import { DEFAULT_RUNTIME_SETTINGS } from './src/data/seedData.ts';
 import type {
   AnnouncementItem,
   CouponItem,
@@ -325,61 +331,133 @@ async function startServer() {
 
   app.use(express.json({ limit: '8mb' }));
 
-  const dataDirOverride = process.env.VOLEX_DATA_DIR || undefined;
-  const adminAuth = createAdminAuthManager(
-    dataDirOverride ? { dataDir: dataDirOverride } : undefined
-  );
-  const storePersistence = createStoreStatePersistence(dataDirOverride);
-  const secretsManager = createSecretsManager(dataDirOverride);
-  adminAuth.bootstrapInitialAdminIfEmpty();
-  secretsManager.readSecrets();
+  const firebaseConfig = getFirebaseAdminConfig();
+  const firestoreDb = getFirebaseAdminDb();
+  const adminAuth = createFirestoreAdminAuthManager(firestoreDb);
+  const storePersistence = createFirestoreStorePersistence(firestoreDb);
+  const secretsManager = createFirestoreSecretsManager(firestoreDb);
+
+  // Best-effort non-fatal boot check so server still binds to port 3000 even
+  // if IAM roles/datastore.user has not been granted yet.
+  try {
+    await adminAuth.bootstrapInitialAdminIfEmpty();
+    await secretsManager.readSecrets();
+    console.log(
+      `[Firestore] Connected to project=${firebaseConfig.projectId} database=${firebaseConfig.firestoreDatabaseId || '(default)'}`
+    );
+  } catch (err) {
+    const dbErr = formatDatabaseError(err);
+    console.warn(`[Firestore] Startup check warning (${dbErr.code}): ${dbErr.error}`);
+  }
+
+  const asyncRoute = (
+    handler: (
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => Promise<unknown> | unknown
+  ): express.RequestHandler => {
+    return (req, res, next) => {
+      Promise.resolve(handler(req, res, next)).catch(next);
+    };
+  };
+
+  type PreloadedAdminReq = express.Request & {
+    _sessionAdminResolved?: { admin: SafeAdminUser | null; fromCookie: boolean };
+  };
+
+  const resolveSessionAdminAsync = async (
+    req: express.Request
+  ): Promise<{ admin: SafeAdminUser | null; fromCookie: boolean }> => {
+    const cookies = parseCookies(req.headers.cookie);
+    if (cookies[ADMIN_SESSION_COOKIE_NAME]) {
+      const cookieAdmin = await adminAuth.verifySessionToken(cookies[ADMIN_SESSION_COOKIE_NAME]);
+      if (cookieAdmin) return { admin: cookieAdmin, fromCookie: true };
+    }
+    const bearerToken = extractBearerToken(req);
+    if (bearerToken) {
+      const bearerAdmin = await adminAuth.verifySessionToken(bearerToken);
+      if (bearerAdmin) return { admin: bearerAdmin, fromCookie: false };
+    }
+    return { admin: null, fromCookie: false };
+  };
+
+  const preloadSessionAdmin: express.RequestHandler = asyncRoute(async (req, _res, next) => {
+    const preReq = req as PreloadedAdminReq;
+    if (!preReq._sessionAdminResolved) {
+      preReq._sessionAdminResolved = await resolveSessionAdminAsync(req);
+    }
+    next();
+  });
 
   const resolveSessionAdmin = (
     req: express.Request
   ): { admin: SafeAdminUser | null; fromCookie: boolean } => {
-    const cookies = parseCookies(req.headers.cookie);
-    const cookieAdmin = adminAuth.verifySessionToken(cookies[ADMIN_SESSION_COOKIE_NAME]);
-    if (cookieAdmin) return { admin: cookieAdmin, fromCookie: true };
-    const bearerToken = extractBearerToken(req);
-    const bearerAdmin = adminAuth.verifySessionToken(bearerToken);
-    if (bearerAdmin) return { admin: bearerAdmin, fromCookie: false };
-    return { admin: null, fromCookie: false };
+    return (req as PreloadedAdminReq)._sessionAdminResolved || { admin: null, fromCookie: false };
   };
 
-  const resolveAdminFromRequest = (req: express.Request): SafeAdminUser | null =>
-    resolveSessionAdmin(req).admin;
+  const resolveAdminFromRequest = async (req: express.Request): Promise<SafeAdminUser | null> => {
+    const preReq = req as PreloadedAdminReq;
+    if (preReq._sessionAdminResolved) return preReq._sessionAdminResolved.admin;
+    const resolved = await resolveSessionAdminAsync(req);
+    preReq._sessionAdminResolved = resolved;
+    return resolved.admin;
+  };
 
-  const { requireAuthUser, requireAdminAuth } = createRbacMiddleware({
+  const { requireAuthUser, requireAdminAuth: baseRequireAdminAuth } = createRbacMiddleware({
     resolveSessionAdmin,
     verifyAccessToken: verifySupabaseAccessToken,
   });
 
-  const requirePluginAuth: express.RequestHandler = (req, res, next) => {
+  const requireAdminAuth: express.RequestHandler = (req, res, next) => {
+    // Only preload Firestore admin session when a session cookie or bearer token is present
+    const hasCookie = Boolean(parseCookies(req.headers.cookie)[ADMIN_SESSION_COOKIE_NAME]);
+    const hasBearer = Boolean(extractBearerToken(req));
+    if (hasCookie || hasBearer) {
+      preloadSessionAdmin(req, res, (err?: unknown) => {
+        if (err) {
+          // If Firestore is temporarily unreachable for cookie lookup, still pass through
+          // only if a Supabase bearer token is available; otherwise surface DB error.
+          if (hasBearer && !hasCookie) {
+            baseRequireAdminAuth(req, res, next);
+            return;
+          }
+          next(err);
+          return;
+        }
+        baseRequireAdminAuth(req, res, next);
+      });
+      return;
+    }
+    baseRequireAdminAuth(req, res, next);
+  };
+
+  const requirePluginAuth: express.RequestHandler = asyncRoute(async (req, res, next) => {
     if (!checkRateLimit(`plugin:${getClientIp(req)}`, 120)) {
       res.status(429).json({ error: 'Plugin polling rate limit exceeded.' });
       return;
     }
     const headerKey =
       (req.headers['x-volex-plugin-key'] as string | undefined) || extractBearerToken(req);
-    if (!secretsManager.verifyPluginKey(headerKey)) {
+    if (!(await secretsManager.verifyPluginKey(headerKey))) {
       res.status(401).json({ error: 'Invalid Minecraft plugin API key.' });
       return;
     }
     next();
-  };
+  });
 
-  const requireStoreBridgeAuth: express.RequestHandler = (req, res, next) => {
+  const requireStoreBridgeAuth: express.RequestHandler = asyncRoute(async (req, res, next) => {
     if (!checkRateLimit(`storebridge:${getClientIp(req)}`, 180)) {
       res.status(429).json({ error: 'StoreBridge polling rate limit exceeded.' });
       return;
     }
     const pairingHeader = req.get('X-Pairing-Code');
-    if (!pairingHeader || !secretsManager.verifyPairingCode(pairingHeader)) {
+    if (!pairingHeader || !(await secretsManager.verifyPairingCode(pairingHeader))) {
       res.status(401).json({ error: 'Invalid or missing X-Pairing-Code header.' });
       return;
     }
-    const state = storePersistence.readState();
-    storePersistence.writeState({
+    const state = await storePersistence.readState();
+    await storePersistence.writeState({
       ...state,
       storebridgeMeta: {
         ...DEFAULT_STOREBRIDGE_META,
@@ -387,13 +465,15 @@ async function startServer() {
         lastPluginPingAt: new Date().toISOString(),
         lastPluginEndpoint: req.path,
       },
-    });
+    }, state);
     next();
-  };
+  });
 
-  const buildStoreBridgeStatus = () => {
-    const state = storePersistence.readState();
-    const secrets = secretsManager.readSecrets();
+  const buildStoreBridgeStatus = async () => {
+    const [state, secrets] = await Promise.all([
+      storePersistence.readState(),
+      secretsManager.readSecrets(),
+    ]);
     const meta = {
       ...DEFAULT_STOREBRIDGE_META,
       ...(state.storebridgeMeta || {}),
@@ -429,8 +509,8 @@ async function startServer() {
     return (process.env.APP_URL || `${proto}://${host}`).replace(/\/+$/, '');
   };
 
-  const buildEsewaAdminStatus = () => {
-    const cfg = secretsManager.getEsewaConfig();
+  const buildEsewaAdminStatus = async () => {
+    const cfg = await secretsManager.getEsewaConfig();
     const endpoints = getEsewaEndpoints(cfg.mode);
     return {
       configured: Boolean(cfg.merchantCode && cfg.secretKey),
@@ -445,9 +525,11 @@ async function startServer() {
     };
   };
 
-  const buildIntegrationStatus = () => {
-    const state = storePersistence.readState();
-    const secrets = secretsManager.readSecrets();
+  const buildIntegrationStatus = async () => {
+    const [state, secrets] = await Promise.all([
+      storePersistence.readState(),
+      secretsManager.readSecrets(),
+    ]);
     const hb = state.pluginHeartbeat || {
       lastHeartbeatAt: null,
       pluginVersion: null,
@@ -471,40 +553,46 @@ async function startServer() {
     };
   };
 
-  const catalogProducts = (): ProductItem[] => {
-    const state = storePersistence.readState();
-    return Array.isArray(state.products) && state.products.length > 0
+  const catalogProducts = async (existingState?: PersistedStoreState): Promise<ProductItem[]> => {
+    const state = existingState || (await storePersistence.readState());
+    return Array.isArray(state.products)
       ? (state.products as unknown as ProductItem[])
-      : DEFAULT_PRODUCTS;
+      : [];
   };
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, service: 'volexmc-store' });
+    res.json({
+      ok: true,
+      service: 'volexmc-store',
+      storage: 'firestore',
+      projectId: firebaseConfig.projectId,
+      databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
+    });
   });
 
-  app.get('/api/server-status', async (req, res) => {
+  app.get('/api/server-status', asyncRoute(async (req, res) => {
     const ip = sanitizeServerAddress(req.query.ip);
     const status = await queryMinecraftServer(ip);
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const settings = state.storeSettings || DEFAULT_RUNTIME_SETTINGS;
     res.json({
       ...status,
       maintenanceMode: Boolean(settings.maintenanceMode),
       maintenanceMessage: settings.maintenanceMessage,
     });
-  });
+  }));
 
-  app.get('/api/store/public', (_req, res) => {
-    res.json(storePersistence.getPublicPayload());
-  });
+  app.get('/api/store/public', asyncRoute(async (_req, res) => {
+    res.json(await storePersistence.getPublicPayload());
+  }));
 
-  app.get('/api/recent-purchases', (_req, res) => {
-    res.json({ items: storePersistence.getRecentPublicPurchases(10) });
-  });
+  app.get('/api/recent-purchases', asyncRoute(async (_req, res) => {
+    res.json({ items: await storePersistence.getRecentPublicPurchases(10) });
+  }));
 
-  app.post('/api/coupons/validate', (req, res) => {
+  app.post('/api/coupons/validate', asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { code?: string; subtotalInr?: number };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const result = validateAndApplyCoupon({
       code: String(body.code || ''),
       coupons: state.coupons || [],
@@ -521,17 +609,17 @@ async function startServer() {
       discountInr: result.discountInr,
       finalTotalInr: result.finalTotalInr,
     });
-  });
+  }));
 
   // Privacy-safe player lookup endpoint (never exposes emails, payment proofs, or secrets)
-  app.get('/api/player-lookup', (req, res) => {
+  app.get('/api/player-lookup', asyncRoute(async (req, res) => {
     const ignRaw = String(req.query.ign || '');
     const check = validateMinecraftUsername(ignRaw);
     if (!check.valid) {
       res.status(400).json({ error: check.error || 'Invalid Minecraft username.' });
       return;
     }
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const ignLower = check.cleaned.toLowerCase();
     const matchingOrders = (state.orders as unknown as OrderItem[]).filter(
       (o) =>
@@ -564,12 +652,12 @@ async function startServer() {
       verifiedPurchasesCount: matchingOrders.length,
       source: synced ? 'plugin' : 'derived',
     });
-  });
+  }));
 
   // Verified Supabase session & server-side role check
-  app.get('/api/auth/me', requireAuthUser, (req, res) => {
+  app.get('/api/auth/me', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
     const isAdminUser = identity.isAuthorizedAdmin || existing?.role === 'admin';
     res.json({
@@ -582,13 +670,13 @@ async function startServer() {
       isAdmin: isAdminUser,
       profile: existing || null,
     });
-  });
+  }));
 
   // Update authenticated player's Minecraft username safely
-  app.patch('/api/player/profile', requireAuthUser, (req, res) => {
+  app.patch('/api/player/profile', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     const body = (req.body || {}) as { minecraftUsername?: string; displayName?: string };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
     let cleanedIgn = typeof existing?.minecraftUsername === 'string' ? existing.minecraftUsername : undefined;
     if (body.minecraftUsername !== undefined) {
@@ -611,12 +699,12 @@ async function startServer() {
       createdAt: existing?.createdAt || now,
       updatedAt: now,
     };
-    storePersistence.upsertCollectionItem('users', updated, 'uid');
+    await storePersistence.upsertCollectionItem('users', updated, 'uid');
     res.json({ ok: true, profile: updated });
-  });
+  }));
 
   // Player-synced state (notifications, wishlist, orders, tickets, refunds, stats, profile)
-  app.get('/api/player/state', requireAuthUser, (req, res) => {
+  app.get('/api/player/state', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     const requestedUid = String(req.query.uid || '').trim();
     if (requestedUid && requestedUid !== identity.uid && !identity.isAuthorizedAdmin) {
@@ -625,7 +713,7 @@ async function startServer() {
     }
     const uid = requestedUid && identity.isAuthorizedAdmin ? requestedUid : identity.uid;
     const ign = String(req.query.ign || '').trim();
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const notifications = (state.notifications || [])
       .filter((n) => n.userId === uid || n.userId === '*')
       .slice(0, 40);
@@ -667,9 +755,9 @@ async function startServer() {
       refundRequests,
       playerStats,
     });
-  });
+  }));
 
-  app.post('/api/player/wishlist', requireAuthUser, (req, res) => {
+  app.post('/api/player/wishlist', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     const body = (req.body || {}) as { uid?: string; productId?: string };
     const requestedUid = String(body.uid || '').trim();
@@ -683,7 +771,7 @@ async function startServer() {
       res.status(400).json({ error: 'productId required.' });
       return;
     }
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const wishlists = { ...(state.wishlists || {}) };
     const current = new Set(wishlists[uid] || []);
     let added = false;
@@ -694,11 +782,11 @@ async function startServer() {
       added = true;
     }
     wishlists[uid] = Array.from(current);
-    storePersistence.writeState({ ...state, wishlists });
+    await storePersistence.writeState({ ...state, wishlists }, state);
     res.json({ ok: true, added, wishlistIds: wishlists[uid] });
-  });
+  }));
 
-  app.post('/api/player/notifications/read', requireAuthUser, (req, res) => {
+  app.post('/api/player/notifications/read', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     const body = (req.body || {}) as { uid?: string; notificationId?: string };
     const requestedUid = String(body.uid || '').trim();
@@ -707,7 +795,7 @@ async function startServer() {
       return;
     }
     const uid = identity.uid;
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const next = (state.notifications || []).map((n) => {
       if (n.userId !== uid) return n;
       if (!body.notificationId || n.id === body.notificationId) {
@@ -715,11 +803,11 @@ async function startServer() {
       }
       return n;
     });
-    storePersistence.writeState({ ...state, notifications: next });
+    await storePersistence.writeState({ ...state, notifications: next }, state);
     res.json({ ok: true });
-  });
+  }));
 
-  app.post('/api/player/refund-request', requireAuthUser, (req, res) => {
+  app.post('/api/player/refund-request', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     const body = (req.body || {}) as {
       orderId?: string;
@@ -738,7 +826,7 @@ async function startServer() {
       res.status(400).json({ error: 'Provide a valid orderId and detailed refund reason (8+ chars).' });
       return;
     }
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const orderIdx = state.orders.findIndex((o) => String(o.id || '') === orderId);
     if (orderIdx === -1) {
       res.status(404).json({ error: 'Order not found.' });
@@ -772,8 +860,8 @@ async function startServer() {
       updatedAt: now,
     };
     state.refundRequests = [refundItem, ...(state.refundRequests || [])];
-    storePersistence.writeState(state);
-    storePersistence.pushNotification({
+    await storePersistence.writeState(state);
+    await storePersistence.pushNotification({
       userId,
       title: 'Refund Request Received',
       message: `Your refund request for order ${orderId} (${order.productName}) is under review by billing staff.`,
@@ -781,17 +869,17 @@ async function startServer() {
       linkUrl: '/account',
     });
     res.json({ ok: true, refund: refundItem });
-  });
+  }));
 
   // Manual eSewa QR Payment Submission (requires JPG/PNG/WEBP <=5MB screenshot + unique Transaction ID)
-  app.post('/api/orders/manual-esewa', requireAuthUser, (req, res) => {
+  app.post('/api/orders/manual-esewa', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     if (!checkRateLimit(`manual_esewa:${identity.uid}`, 20)) {
       res.status(429).json({ error: 'Too many order submissions. Please wait a moment.' });
       return;
     }
 
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     if (state.storeSettings?.maintenanceMode) {
       res.status(503).json({
         error: 'Store checkout is temporarily paused during scheduled realm maintenance.',
@@ -854,7 +942,7 @@ async function startServer() {
       return;
     }
 
-    const catalog = catalogProducts();
+    const catalog = await catalogProducts();
     const byId = new Map(catalog.map((p) => [p.id, p]));
     const resolvedItems: Array<{
       product: ProductItem;
@@ -975,13 +1063,13 @@ async function startServer() {
       ...state.orders.filter((o) => String(o.id || '') !== orderId),
     ];
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       orders: nextOrders,
       storebridge_orders: sbResult.orders,
-    });
+    }, state);
 
-    storePersistence.pushNotification({
+    await storePersistence.pushNotification({
       userId: identity.uid,
       title: 'Payment Submitted for Verification',
       message: `Order ${orderId} (${productName} · NPR ${amountNpr}) is awaiting admin verification. Ref: ${txnCheck.cleaned}`,
@@ -989,7 +1077,7 @@ async function startServer() {
       linkUrl: '/orders',
     });
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: identity.email || identity.uid,
       action: 'MANUAL_ESEWA_SUBMITTED',
       target: orderId,
@@ -1006,9 +1094,9 @@ async function startServer() {
       status: 'AWAITING_VERIFICATION',
       order: cleanOrder,
     });
-  });
+  }));
 
-  app.post('/api/orders/sync', requireAuthUser, (req, res) => {
+  app.post('/api/orders/sync', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     const order = req.body as Record<string, unknown> | undefined;
     if (!order || typeof order.id !== 'string' || typeof order.minecraftUsername !== 'string') {
@@ -1034,7 +1122,7 @@ async function startServer() {
       }
     }
 
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     if (
       hasDuplicateTransactionId({
         orders: state.orders,
@@ -1078,7 +1166,7 @@ async function startServer() {
 
     const commands = buildCommandsForOrderItems({
       order: order as unknown as OrderItem,
-      products: catalogProducts(),
+      products: await catalogProducts(),
     });
 
     const cleanOrder: Record<string, unknown> = {
@@ -1121,13 +1209,13 @@ async function startServer() {
       cleanOrder,
       ...state.orders.filter((o) => String(o.id || '') !== String(cleanOrder.id)),
     ];
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       orders: nextOrders,
       storebridge_orders: sbResult.orders,
-    });
+    }, state);
 
-    storePersistence.pushNotification({
+    await storePersistence.pushNotification({
       userId: identity.uid,
       title: 'Order Submitted for Verification',
       message: `Order ${cleanOrder.id} (${String(cleanOrder.productName || 'Item')}) is awaiting admin payment verification.`,
@@ -1143,14 +1231,14 @@ async function startServer() {
       status: 'AWAITING_VERIFICATION',
       storebridgeQueued: false,
     });
-  });
+  }));
 
   // ========================================================================
   // Player Minecraft Account Linking API (/api/account/*)
   // ========================================================================
-  app.get('/api/account/link-status', requireAuthUser, (req, res) => {
+  app.get('/api/account/link-status', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const account = (state.linked_accounts || []).find((a) => a.user_id === identity.uid) || null;
     const nowMs = Date.now();
     const activeEntry =
@@ -1172,16 +1260,16 @@ async function startServer() {
           }
         : null,
     });
-  });
+  }));
 
-  app.post('/api/account/link-code', requireAuthUser, (req, res) => {
+  app.post('/api/account/link-code', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     if (!checkRateLimit(`link_code:${identity.uid}:${getClientIp(req)}`, 10)) {
       res.status(429).json({ error: 'Too many code requests. Please wait a minute and try again.' });
       return;
     }
     const body = (req.body || {}) as { minecraftUsername?: string };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const existingUser = state.users.find((u) => String(u.uid || '') === identity.uid);
     const ignHint =
       (typeof body.minecraftUsername === 'string' && body.minecraftUsername.trim()) ||
@@ -1193,30 +1281,30 @@ async function startServer() {
       minecraftUsername: ignHint,
     });
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       auth_codes: issued.authCodes,
-    });
+    }, state);
 
     res.status(200).json({
       code: issued.record.code,
       expires_at: issued.record.expires_at,
       command: `/auth ${issued.record.code}`,
     });
-  });
+  }));
 
-  app.delete('/api/account/link', requireAuthUser, (req, res) => {
+  app.delete('/api/account/link', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const nextLinks = (state.linked_accounts || []).filter((a) => a.user_id !== identity.uid);
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       linked_accounts: nextLinks,
-    });
+    }, state);
     res.json({ ok: true, linked: false });
-  });
+  }));
 
-  app.post('/api/users/sync', requireAuthUser, (req, res) => {
+  app.post('/api/users/sync', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     const profile = req.body as Record<string, unknown> | undefined;
     if (!profile) {
@@ -1232,9 +1320,9 @@ async function startServer() {
       res.status(400).json({ error: 'Verified email required.' });
       return;
     }
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
-    storePersistence.upsertCollectionItem(
+    await storePersistence.upsertCollectionItem(
       'users',
       {
         uid: identity.uid,
@@ -1253,9 +1341,9 @@ async function startServer() {
       'uid'
     );
     res.json({ ok: true, role: existing?.role === 'admin' ? 'admin' : 'user' });
-  });
+  }));
 
-  app.post('/api/tickets/sync', requireAuthUser, (req, res) => {
+  app.post('/api/tickets/sync', requireAuthUser, asyncRoute(async (req, res) => {
     const identity = (req as RbacRequest).authUser!;
     const ticket = req.body as Record<string, unknown> | undefined;
     if (!ticket || typeof ticket.id !== 'string' || typeof ticket.subject !== 'string') {
@@ -1274,29 +1362,29 @@ async function startServer() {
       updatedAt: new Date().toISOString(),
     };
     delete cleanTicket.adminReply;
-    storePersistence.upsertCollectionItem('supportTickets', cleanTicket, 'id');
+    await storePersistence.upsertCollectionItem('supportTickets', cleanTicket, 'id');
     res.json({ ok: true });
-  });
+  }));
 
   // ========================================================================
   // eSewa (Nepal) ePay v2 Payment Gateway API (Server-Signed & Verified)
   // ========================================================================
-  app.get('/api/payments/esewa/status', (_req, res) => {
-    const cfg = secretsManager.getEsewaConfig();
+  app.get('/api/payments/esewa/status', asyncRoute(async (_req, res) => {
+    const cfg = await secretsManager.getEsewaConfig();
     res.json({
       configured: Boolean(cfg.merchantCode && cfg.secretKey),
       mode: cfg.mode,
     });
-  });
+  }));
 
-  app.post('/api/payments/esewa/initiate', requireAuthUser, (req, res) => {
+  app.post('/api/payments/esewa/initiate', requireAuthUser, asyncRoute(async (req, res) => {
     const authUser = (req as RbacRequest).authUser!;
     if (!checkRateLimit(`esewa:init:${authUser.uid}`, 20)) {
       res.status(429).json({ error: 'Too many eSewa payment requests. Please wait a minute.' });
       return;
     }
 
-    const cfg = secretsManager.getEsewaConfig();
+    const cfg = await secretsManager.getEsewaConfig();
     if (!cfg.merchantCode || !cfg.secretKey) {
       res.status(503).json({
         error: 'Direct gateway checkout is not enabled. Use the existing eSewa QR / Proof checkout flow.',
@@ -1321,7 +1409,7 @@ async function startServer() {
       return;
     }
 
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     if (state.storeSettings?.maintenanceMode) {
       res.status(503).json({
         error: 'Store checkout is temporarily paused during scheduled maintenance.',
@@ -1329,7 +1417,7 @@ async function startServer() {
       return;
     }
 
-    const products = catalogProducts();
+    const products = await catalogProducts();
     const productById = new Map(products.map((p) => [p.id, p]));
     const nprRate = state.storeSettings?.nprPerInrRate || DEFAULT_RUNTIME_SETTINGS.nprPerInrRate;
 
@@ -1455,11 +1543,11 @@ async function startServer() {
       updatedAt: nowIso,
     };
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       storebridge_orders: sbResult.orders,
       orders: [mainOrderDoc, ...state.orders].slice(0, 1000),
-    });
+    }, state);
 
     const baseUrl = getPublicAppBaseUrl(req);
     const successUrl = `${baseUrl}/api/payments/esewa/callback/success`;
@@ -1473,7 +1561,7 @@ async function startServer() {
       failureUrl,
     });
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: authUser.email || authUser.uid,
       action: 'ESEWA_ORDER_INITIATED',
       target: orderId,
@@ -1488,9 +1576,9 @@ async function startServer() {
       actionUrl: paymentForm.actionUrl,
       formFields: paymentForm.formFields,
     });
-  });
+  }));
 
-  app.get('/api/payments/esewa/callback/success', async (req, res) => {
+  app.get('/api/payments/esewa/callback/success', asyncRoute(async (req, res) => {
     const rawData = typeof req.query.data === 'string' ? req.query.data : '';
     const decoded = decodeEsewaCallbackData(rawData);
     if (!decoded || !decoded.transaction_uuid) {
@@ -1499,7 +1587,7 @@ async function startServer() {
     }
 
     const txUuid = String(decoded.transaction_uuid).trim();
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const order = (state.storebridge_orders || []).find((o) => o.transaction_uuid === txUuid);
     if (!order) {
       res.redirect(`/payment/esewa/failure?reason=order_not_found&txn=${encodeURIComponent(txUuid)}`);
@@ -1514,7 +1602,7 @@ async function startServer() {
       return;
     }
 
-    const cfg = secretsManager.getEsewaConfig();
+    const cfg = await secretsManager.getEsewaConfig();
     if (!cfg.merchantCode || !cfg.secretKey) {
       res.redirect(`/payment/esewa/failure?orderId=${encodeURIComponent(order.id)}&reason=config_missing`);
       return;
@@ -1539,7 +1627,7 @@ async function startServer() {
 
     if (!verification.verified) {
       if (isEsewaTerminalFailureStatus(verification.status)) {
-        const latest = storePersistence.readState();
+        const latest = await storePersistence.readState();
         const failed = markStoreBridgeOrderFailed({
           orders: latest.storebridge_orders || [],
           idOrTransactionUuid: order.id,
@@ -1555,11 +1643,11 @@ async function startServer() {
               }
             : o
         );
-        storePersistence.writeState({
+        await storePersistence.writeState({
           ...latest,
           storebridge_orders: failed.orders,
           orders: nextMainOrders,
-        });
+        }, latest);
       }
       res.redirect(
         `/payment/esewa/failure?orderId=${encodeURIComponent(order.id)}&txn=${encodeURIComponent(txUuid)}&reason=${encodeURIComponent(verification.status)}`
@@ -1568,7 +1656,7 @@ async function startServer() {
     }
 
     // Step 3: Transition PENDING_PAYMENT -> PENDING (ready for StoreBridge Minecraft delivery)
-    const latest = storePersistence.readState();
+    const latest = await storePersistence.readState();
     const refId = verification.refId || (decoded.transaction_code ? String(decoded.transaction_code) : null);
     const paidIso = new Date().toISOString();
     const paidResult = markStoreBridgeOrderPaid({
@@ -1591,14 +1679,14 @@ async function startServer() {
         : o
     );
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...latest,
       storebridge_orders: paidResult.orders,
       orders: nextMainOrders,
-    });
+    }, latest);
 
     if (order.user_id && !paidResult.alreadyPaid) {
-      storePersistence.pushNotification({
+      await storePersistence.pushNotification({
         userId: order.user_id,
         title: 'eSewa Payment Verified!',
         message: `Your order ${order.id} (NPR ${expectedAmountNpr}) is verified and queued for in-game delivery to ${order.player}.`,
@@ -1607,7 +1695,7 @@ async function startServer() {
       });
     }
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: 'esewa-gateway',
       action: 'ESEWA_PAYMENT_VERIFIED',
       target: order.id,
@@ -1617,16 +1705,16 @@ async function startServer() {
     res.redirect(
       `/payment/esewa/success?orderId=${encodeURIComponent(order.id)}&txn=${encodeURIComponent(txUuid)}&ref=${encodeURIComponent(refId || '')}&amount=${encodeURIComponent(String(expectedAmountNpr))}&status=PENDING`
     );
-  });
+  }));
 
-  app.get('/api/payments/esewa/callback/failure', (req, res) => {
+  app.get('/api/payments/esewa/callback/failure', asyncRoute(async (req, res) => {
     const queryOrderId = typeof req.query.orderId === 'string' ? req.query.orderId.trim() : '';
     const queryTxn = typeof req.query.transaction_uuid === 'string' ? req.query.transaction_uuid.trim() : '';
     const decoded = typeof req.query.data === 'string' ? decodeEsewaCallbackData(req.query.data) : null;
     const key = queryOrderId || queryTxn || (decoded?.transaction_uuid ? String(decoded.transaction_uuid) : '');
 
     if (key) {
-      const state = storePersistence.readState();
+      const state = await storePersistence.readState();
       const failed = markStoreBridgeOrderFailed({
         orders: state.storebridge_orders || [],
         idOrTransactionUuid: key,
@@ -1643,12 +1731,12 @@ async function startServer() {
               }
             : o
         );
-        storePersistence.writeState({
+        await storePersistence.writeState({
           ...state,
           storebridge_orders: failed.orders,
           orders: nextMainOrders,
-        });
-        storePersistence.appendActivityLog({
+        }, state);
+        await storePersistence.appendActivityLog({
           actorEmail: 'esewa-gateway',
           action: 'ESEWA_PAYMENT_FAILED',
           target: failed.order.id,
@@ -1660,11 +1748,11 @@ async function startServer() {
     }
 
     res.redirect('/payment/esewa/failure?reason=cancelled');
-  });
+  }));
 
-  app.get('/api/payments/esewa/order-status/:orderId', requireAuthUser, (req, res) => {
+  app.get('/api/payments/esewa/order-status/:orderId', requireAuthUser, asyncRoute(async (req, res) => {
     const authUser = (req as RbacRequest).authUser!;
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const order = (state.storebridge_orders || []).find((o) => o.id === req.params.orderId);
     if (!order) {
       res.status(404).json({ error: 'Order not found.' });
@@ -1687,20 +1775,20 @@ async function startServer() {
       paid_at: order.paid_at || null,
       claimed_at: order.claimed_at,
     });
-  });
+  }));
 
   // ========================================================================
   // StoreBridge Minecraft Plugin Integration API (X-Pairing-Code)
   // ========================================================================
-  app.get('/api/plugin/orders/pending', requireStoreBridgeAuth, (_req, res) => {
-    const state = storePersistence.readState();
+  app.get('/api/plugin/orders/pending', requireStoreBridgeAuth, asyncRoute(async (_req, res) => {
+    const state = await storePersistence.readState();
     const pending = getPendingStoreBridgeOrders(state.storebridge_orders || []);
     res.status(200).json(pending);
-  });
+  }));
 
-  app.post('/api/plugin/orders/claimed', requireStoreBridgeAuth, (req, res) => {
+  app.post('/api/plugin/orders/claimed', requireStoreBridgeAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { id?: unknown };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const result = markStoreBridgeOrderClaimed({
       orders: state.storebridge_orders || [],
       id: body.id,
@@ -1726,14 +1814,14 @@ async function startServer() {
       };
     });
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       storebridge_orders: result.orders,
       ...(matchedMainOrder ? { orders: nextMainOrders } : {}),
-    });
+    }, state);
 
     if (matchedMainOrder && targetUserId) {
-      storePersistence.pushNotification({
+      await storePersistence.pushNotification({
         userId: targetUserId,
         title: 'In-Game Delivery Claimed!',
         message: `Your order ${claimedId} has been executed for ${result.order!.player} on the Minecraft server.`,
@@ -1743,11 +1831,11 @@ async function startServer() {
     }
 
     res.status(200).json({ success: true });
-  });
+  }));
 
-  app.post('/api/plugin/auth/verify', requireStoreBridgeAuth, (req, res) => {
+  app.post('/api/plugin/auth/verify', requireStoreBridgeAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { uuid?: unknown; player?: unknown; code?: unknown };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const result = verifyAuthCodeAndLink({
       authCodes: state.auth_codes || [],
       linkedAccounts: state.linked_accounts || [],
@@ -1772,14 +1860,14 @@ async function startServer() {
         : u
     );
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       auth_codes: result.authCodes,
       linked_accounts: result.linkedAccounts,
       users: nextUsers,
-    });
+    }, state);
 
-    storePersistence.pushNotification({
+    await storePersistence.pushNotification({
       userId: linked.user_id,
       title: 'Minecraft Account Linked!',
       message: `Your website account is now linked to ${linked.minecraft_username}.`,
@@ -1787,7 +1875,7 @@ async function startServer() {
       linkUrl: '/dashboard',
     });
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: 'storebridge-plugin',
       action: 'ACCOUNT_LINKED',
       target: linked.minecraft_username,
@@ -1801,10 +1889,10 @@ async function startServer() {
       uuid: linked.minecraft_uuid,
       user_id: linked.user_id,
     });
-  });
+  }));
 
   // PaperMC 1.21.6 Companion Plugin API (/api/plugin/*)
-  app.post('/api/plugin/heartbeat', requirePluginAuth, (req, res) => {
+  app.post('/api/plugin/heartbeat', requirePluginAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as {
       pluginVersion?: string;
       tps?: number;
@@ -1819,7 +1907,7 @@ async function startServer() {
       }>;
     };
 
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const now = new Date().toISOString();
     const nextStats = { ...(state.playerStats || {}) };
     if (Array.isArray(body.players)) {
@@ -1842,7 +1930,7 @@ async function startServer() {
       }
     }
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       playerStats: nextStats,
       pluginHeartbeat: {
@@ -1851,16 +1939,16 @@ async function startServer() {
         tps: typeof body.tps === 'number' ? Math.round(body.tps * 100) / 100 : 20,
         onlinePlayersReported: typeof body.onlinePlayers === 'number' ? body.onlinePlayers : 0,
       },
-    });
+    }, state);
     res.json({ ok: true, serverTime: now });
-  });
+  }));
 
-  app.get('/api/plugin/poll-deliveries', requirePluginAuth, (req, res) => {
+  app.get('/api/plugin/poll-deliveries', requirePluginAuth, asyncRoute(async (req, res) => {
     const limit = Math.max(1, Math.min(20, Number(req.query.limit || 10)));
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const { claimed, jobs } = claimQueuedDeliveries(state.deliveryJobs || [], limit);
     if (claimed.length > 0) {
-      storePersistence.writeState({ ...state, deliveryJobs: jobs });
+      await storePersistence.writeState({ ...state, deliveryJobs: jobs }, state);
     }
     res.json({
       deliveries: claimed.map((j) => ({
@@ -1871,9 +1959,9 @@ async function startServer() {
         commands: j.commands,
       })),
     });
-  });
+  }));
 
-  app.post('/api/plugin/ack-delivery', requirePluginAuth, (req, res) => {
+  app.post('/api/plugin/ack-delivery', requirePluginAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as {
       jobId?: string;
       success?: boolean;
@@ -1883,7 +1971,7 @@ async function startServer() {
       res.status(400).json({ error: 'jobId is required.' });
       return;
     }
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const ack = applyDeliveryAcknowledgement({
       jobs: state.deliveryJobs || [],
       logs: state.deliveryLogs || [],
@@ -1912,15 +2000,15 @@ async function startServer() {
       });
     }
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       orders: nextOrders,
       deliveryJobs: ack.jobs,
       deliveryLogs: ack.logs,
-    });
+    }, state);
 
     if (ack.orderFullyDelivered && targetUserId) {
-      storePersistence.pushNotification({
+      await storePersistence.pushNotification({
         userId: targetUserId,
         title: 'In-Game Delivery Complete!',
         message: `${ack.updatedJob.productName} has been delivered to ${ack.updatedJob.minecraftUsername} on play.volex.indevs.in.`,
@@ -1934,11 +2022,11 @@ async function startServer() {
       job: ack.updatedJob,
       orderFullyDelivered: ack.orderFullyDelivered,
     });
-  });
+  }));
 
   // Admin Auth Endpoints
-  app.get('/api/admin/auth/status', async (req, res) => {
-    const configured = adminAuth.hasConfiguredAdmin();
+  app.get('/api/admin/auth/status', asyncRoute(async (req, res) => {
+    const configured = await adminAuth.hasConfiguredAdmin();
     const bearer = extractBearerToken(req);
     if (bearer) {
       const fbIdentity = await verifySupabaseAccessToken(bearer);
@@ -1952,16 +2040,16 @@ async function startServer() {
         return;
       }
     }
-    const admin = resolveAdminFromRequest(req);
+    const admin = await resolveAdminFromRequest(req);
     res.json({
       configured,
       setupRequired: !configured,
       authenticated: Boolean(admin),
       admin,
     });
-  });
+  }));
 
-  app.post('/api/admin/auth/login', async (req, res) => {
+  app.post('/api/admin/auth/login', asyncRoute(async (req, res) => {
     if (!isTrustedSameOrigin(req)) {
       res.status(403).json({ error: 'Cross-origin admin login request blocked.' });
       return;
@@ -2004,7 +2092,7 @@ async function startServer() {
       return;
     }
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: result.admin.email,
       action: 'ADMIN_LOGIN',
       target: 'Admin Session',
@@ -2017,13 +2105,13 @@ async function startServer() {
       admin: result.admin,
       sessionToken: result.token,
     });
-  });
+  }));
 
-  app.post('/api/admin/auth/logout', (req, res) => {
-    const admin = resolveAdminFromRequest(req);
+  app.post('/api/admin/auth/logout', asyncRoute(async (req, res) => {
+    const admin = await resolveAdminFromRequest(req);
     if (admin) {
-      adminAuth.revokeAdminSession(admin.id);
-      storePersistence.appendActivityLog({
+      await adminAuth.revokeAdminSession(admin.id);
+      await storePersistence.appendActivityLog({
         actorEmail: admin.email,
         action: 'ADMIN_LOGOUT',
         target: 'Admin Session',
@@ -2032,9 +2120,9 @@ async function startServer() {
     }
     clearAdminSessionCookie(req, res);
     res.json({ authenticated: false });
-  });
+  }));
 
-  app.post('/api/admin/auth/change-password', requireAdminAuth, async (req, res) => {
+  app.post('/api/admin/auth/change-password', requireAdminAuth, asyncRoute(async (req, res) => {
     const admin = (req as express.Request & { adminUser: SafeAdminUser }).adminUser;
     const body = (req.body || {}) as { currentPassword?: string; newPassword?: string };
     const result = await adminAuth.changePassword({
@@ -2048,7 +2136,7 @@ async function startServer() {
       return;
     }
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: admin.email,
       action: 'PASSWORD_ROTATED',
       target: 'Admin Security',
@@ -2057,14 +2145,14 @@ async function startServer() {
 
     setAdminSessionCookie(req, res, result.token, result.maxAgeSeconds);
     res.json({ ok: true, admin: result.admin, sessionToken: result.token });
-  });
+  }));
 
   const actorOf = (req: express.Request) =>
     (req as express.Request & { adminUser?: SafeAdminUser }).adminUser?.email || 'admin';
 
   // Protected Admin Management API (/api/admin/*)
-  app.get('/api/admin/overview', requireAdminAuth, (_req, res) => {
-    const state = storePersistence.readState();
+  app.get('/api/admin/overview', requireAdminAuth, asyncRoute(async (_req, res) => {
+    const state = await storePersistence.readState();
     res.json({
       orders: state.orders,
       users: state.users,
@@ -2080,30 +2168,30 @@ async function startServer() {
       announcements: state.announcements || [],
       serverEvents: state.serverEvents || [],
       storeSettings: state.storeSettings || DEFAULT_RUNTIME_SETTINGS,
-      integrationStatus: buildIntegrationStatus(),
-      publicStore: storePersistence.getPublicPayload(),
+      integrationStatus: await buildIntegrationStatus(),
+      publicStore: await storePersistence.getPublicPayload(),
     });
-  });
+  }));
 
-  app.get('/api/admin/activity-logs', requireAdminAuth, (_req, res) => {
-    const state = storePersistence.readState();
+  app.get('/api/admin/activity-logs', requireAdminAuth, asyncRoute(async (_req, res) => {
+    const state = await storePersistence.readState();
     res.json({ logs: state.activityLogs || [] });
-  });
+  }));
 
   // Website Editor Draft / Publish / Discard / Versions
-  app.get('/api/admin/website', requireAdminAuth, (_req, res) => {
-    const state = storePersistence.readState();
+  app.get('/api/admin/website', requireAdminAuth, asyncRoute(async (_req, res) => {
+    const state = await storePersistence.readState();
     res.json({
       published: state.websitePublished || null,
       draft: state.websiteDraft || state.websitePublished || null,
       versions: state.websiteVersions || [],
     });
-  });
+  }));
 
-  app.put('/api/admin/website/draft', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/website/draft', requireAdminAuth, asyncRoute(async (req, res) => {
     const draftPayload = (req.body || {}) as Record<string, unknown>;
-    const updated = storePersistence.saveWebsiteDraft(draftPayload);
-    storePersistence.appendActivityLog({
+    const updated = await storePersistence.saveWebsiteDraft(draftPayload);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'WEBSITE_DRAFT_SAVED',
       target: 'Website Editor',
@@ -2115,13 +2203,13 @@ async function startServer() {
       published: updated.websitePublished || null,
       versions: updated.websiteVersions || [],
     });
-  });
+  }));
 
-  app.post('/api/admin/website/publish', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/website/publish', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = req.body as Record<string, unknown> | undefined;
     const override = body && Object.keys(body).length > 0 ? body : undefined;
-    const updated = storePersistence.publishWebsiteDraft(override, actorOf(req));
-    storePersistence.appendActivityLog({
+    const updated = await storePersistence.publishWebsiteDraft(override, actorOf(req));
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'WEBSITE_PUBLISHED',
       target: 'Website Editor',
@@ -2134,15 +2222,15 @@ async function startServer() {
       siteConfig: updated.siteConfig,
       versions: updated.websiteVersions || [],
     });
-  });
+  }));
 
-  app.post('/api/admin/website/versions/:id/restore', requireAdminAuth, (req, res) => {
-    const updated = storePersistence.restoreWebsiteVersion(req.params.id);
+  app.post('/api/admin/website/versions/:id/restore', requireAdminAuth, asyncRoute(async (req, res) => {
+    const updated = await storePersistence.restoreWebsiteVersion(req.params.id);
     if (!updated) {
       res.status(404).json({ error: 'Version snapshot not found.' });
       return;
     }
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'WEBSITE_VERSION_RESTORED',
       target: req.params.id,
@@ -2153,11 +2241,11 @@ async function startServer() {
       draft: updated.websiteDraft,
       versions: updated.websiteVersions || [],
     });
-  });
+  }));
 
-  app.post('/api/admin/website/discard', requireAdminAuth, (req, res) => {
-    const updated = storePersistence.discardWebsiteDraft();
-    storePersistence.appendActivityLog({
+  app.post('/api/admin/website/discard', requireAdminAuth, asyncRoute(async (req, res) => {
+    const updated = await storePersistence.discardWebsiteDraft();
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'WEBSITE_DRAFT_DISCARDED',
       target: 'Website Editor',
@@ -2168,9 +2256,9 @@ async function startServer() {
       draft: updated.websiteDraft || null,
       published: updated.websitePublished || null,
     });
-  });
+  }));
 
-  app.put('/api/admin/products/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/products/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const rawBody = (req.body || {}) as Record<string, unknown>;
     const item: Record<string, unknown> = {
       ...rawBody,
@@ -2187,55 +2275,55 @@ async function startServer() {
         delete item.deliveryCommands;
       }
     }
-    storePersistence.upsertCollectionItem('products', item, 'id', true);
-    storePersistence.appendActivityLog({
+    await storePersistence.upsertCollectionItem('products', item, 'id', true);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'PRODUCT_SAVED',
       target: String(item.name || req.params.id),
       details: `Saved product (${req.params.id})`,
     });
     res.json({ ok: true, item });
-  });
+  }));
 
-  app.delete('/api/admin/products/:id', requireAdminAuth, (req, res) => {
-    storePersistence.deleteCollectionItem('products', req.params.id);
-    storePersistence.appendActivityLog({
+  app.delete('/api/admin/products/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    await storePersistence.deleteCollectionItem('products', req.params.id);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'PRODUCT_DELETED',
       target: req.params.id,
       details: `Deleted product ${req.params.id}`,
     });
     res.json({ ok: true });
-  });
+  }));
 
-  app.put('/api/admin/categories/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/categories/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const item: Record<string, unknown> = {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    storePersistence.upsertCollectionItem('categories', item, 'id');
-    storePersistence.appendActivityLog({
+    await storePersistence.upsertCollectionItem('categories', item, 'id');
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'CATEGORY_SAVED',
       target: String(item.name || req.params.id),
       details: `Saved category (${req.params.id})`,
     });
     res.json({ ok: true, item });
-  });
+  }));
 
-  app.delete('/api/admin/categories/:id', requireAdminAuth, (req, res) => {
-    storePersistence.deleteCollectionItem('categories', req.params.id);
-    storePersistence.appendActivityLog({
+  app.delete('/api/admin/categories/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    await storePersistence.deleteCollectionItem('categories', req.params.id);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'CATEGORY_DELETED',
       target: req.params.id,
       details: `Deleted category ${req.params.id}`,
     });
     res.json({ ok: true });
-  });
+  }));
 
   // Coupons CRUD
-  app.put('/api/admin/coupons/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/coupons/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = req.body as Partial<CouponItem>;
     const code = String(body.code || req.params.id).trim().toUpperCase();
     const coupon: CouponItem = {
@@ -2252,39 +2340,39 @@ async function startServer() {
       active: body.active !== false,
       updatedAt: new Date().toISOString(),
     };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const list = [...(state.coupons || [])];
     const idx = list.findIndex((c) => c.id === coupon.id);
     if (idx >= 0) list[idx] = coupon;
     else list.unshift(coupon);
-    storePersistence.writeState({ ...state, coupons: list });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, coupons: list }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'COUPON_SAVED',
       target: coupon.code,
       details: `Saved promo code ${coupon.code} (${coupon.discountValue}${coupon.discountType === 'percent' ? '%' : ' INR'})`,
     });
     res.json({ ok: true, coupon, coupons: list });
-  });
+  }));
 
-  app.delete('/api/admin/coupons/:id', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.delete('/api/admin/coupons/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const next = (state.coupons || []).filter((c) => c.id !== req.params.id);
-    storePersistence.writeState({ ...state, coupons: next });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, coupons: next }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'COUPON_DELETED',
       target: req.params.id,
       details: `Deleted promo code ${req.params.id}`,
     });
     res.json({ ok: true, coupons: next });
-  });
+  }));
 
   // Announcements & Server Events CRUD
-  app.put('/api/admin/announcements/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/announcements/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = req.body as Partial<AnnouncementItem>;
     const now = new Date().toISOString();
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const list = [...(state.announcements || [])];
     const existing = list.find((a) => a.id === req.params.id);
     const item: AnnouncementItem = {
@@ -2302,32 +2390,32 @@ async function startServer() {
     const idx = list.findIndex((a) => a.id === item.id);
     if (idx >= 0) list[idx] = item;
     else list.unshift(item);
-    storePersistence.writeState({ ...state, announcements: list });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, announcements: list }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'ANNOUNCEMENT_SAVED',
       target: item.title,
       details: `Saved announcement (${item.tag})`,
     });
     res.json({ ok: true, item, announcements: list });
-  });
+  }));
 
-  app.delete('/api/admin/announcements/:id', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.delete('/api/admin/announcements/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const next = (state.announcements || []).filter((a) => a.id !== req.params.id);
-    storePersistence.writeState({ ...state, announcements: next });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, announcements: next }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'ANNOUNCEMENT_DELETED',
       target: req.params.id,
       details: `Removed announcement ${req.params.id}`,
     });
     res.json({ ok: true, announcements: next });
-  });
+  }));
 
-  app.put('/api/admin/events/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/events/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = req.body as Partial<ServerEventItem>;
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const list = [...(state.serverEvents || [])];
     const item: ServerEventItem = {
       id: req.params.id,
@@ -2343,30 +2431,30 @@ async function startServer() {
     const idx = list.findIndex((e) => e.id === item.id);
     if (idx >= 0) list[idx] = item;
     else list.unshift(item);
-    storePersistence.writeState({ ...state, serverEvents: list });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, serverEvents: list }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'EVENT_SAVED',
       target: item.title,
       details: `Saved server event (${item.category})`,
     });
     res.json({ ok: true, item, serverEvents: list });
-  });
+  }));
 
-  app.delete('/api/admin/events/:id', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.delete('/api/admin/events/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const next = (state.serverEvents || []).filter((e) => e.id !== req.params.id);
-    storePersistence.writeState({ ...state, serverEvents: next });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, serverEvents: next }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'EVENT_DELETED',
       target: req.params.id,
       details: `Removed event ${req.params.id}`,
     });
     res.json({ ok: true, serverEvents: next });
-  });
+  }));
 
-  app.put('/api/admin/payment-methods/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/payment-methods/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const idLower = String(req.params.id || '').toLowerCase();
     const nameLower = String((req.body as { name?: unknown })?.name || '').toLowerCase();
     if (
@@ -2382,32 +2470,32 @@ async function startServer() {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    storePersistence.upsertCollectionItem('paymentMethods', item, 'id');
-    storePersistence.appendActivityLog({
+    await storePersistence.upsertCollectionItem('paymentMethods', item, 'id');
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'PAYMENT_METHOD_UPDATED',
       target: String(item.name || req.params.id),
       details: `Updated gateway (${Boolean(item.enabled) ? 'enabled' : 'disabled'})`,
     });
     res.json({ ok: true, item });
-  });
+  }));
 
-  app.put('/api/admin/site-config', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.put('/api/admin/site-config', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     state.siteConfig = { ...(req.body as Record<string, unknown>), updatedAt: new Date().toISOString() };
-    storePersistence.writeState(state);
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState(state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'SERVER_SETTINGS_SAVED',
       target: 'Server Settings',
       details: `Updated server IP ${String(state.siteConfig.serverIp || '')}`,
     });
     res.json({ ok: true, siteConfig: state.siteConfig });
-  });
+  }));
 
-  app.put('/api/admin/store-settings', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/store-settings', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = req.body as Partial<StoreRuntimeSettings>;
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const current = state.storeSettings || DEFAULT_RUNTIME_SETTINGS;
     const next: StoreRuntimeSettings = {
       nprPerInrRate:
@@ -2433,23 +2521,23 @@ async function startServer() {
           ? Boolean(body.autoQueueOnApprove)
           : current.autoQueueOnApprove,
     };
-    storePersistence.writeState({ ...state, storeSettings: next });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, storeSettings: next }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STORE_SETTINGS_UPDATED',
       target: 'Runtime Settings',
       details: `NPR Rate: ${next.nprPerInrRate}, Maintenance: ${next.maintenanceMode ? 'ON' : 'OFF'}`,
     });
     res.json({ ok: true, storeSettings: next });
-  });
+  }));
 
-  app.patch('/api/admin/orders/:id', requireAdminAuth, (req, res) => {
+  app.patch('/api/admin/orders/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as {
       status?: string;
       adminNotes?: string;
       rejectionReason?: string;
     };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const idx = state.orders.findIndex((o) => String(o.id || '') === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Order not found.' });
@@ -2480,7 +2568,7 @@ async function startServer() {
       if (state.storeSettings?.autoQueueOnApprove ?? true) {
         const queued = enqueueDeliveriesForOrder({
           order: updatedOrder as unknown as OrderItem,
-          products: catalogProducts(),
+          products: await catalogProducts(),
           existingJobs: nextJobs,
           existingLogs: nextLogs,
         });
@@ -2506,7 +2594,7 @@ async function startServer() {
               ? normalizeStoreBridgeCommandList(updatedOrder.commands)
               : buildCommandsForOrderItems({
                   order: updatedOrder as unknown as OrderItem,
-                  products: catalogProducts(),
+                  products: await catalogProducts(),
                 });
           const sbResult = enqueueStoreBridgeOrder({
             orders: nextStoreBridgeOrders,
@@ -2549,11 +2637,11 @@ async function startServer() {
     state.deliveryJobs = nextJobs;
     state.deliveryLogs = nextLogs;
     state.storebridge_orders = nextStoreBridgeOrders;
-    storePersistence.writeState(state);
+    await storePersistence.writeState(state);
 
     if (prevOrder.userId && body.status && body.status !== prevOrder.status) {
       const isRejected = body.status === 'Rejected' || body.status === 'REJECTED';
-      storePersistence.pushNotification({
+      await storePersistence.pushNotification({
         userId: prevOrder.userId,
         title: isRejected
           ? 'Payment Verification Rejected'
@@ -2568,7 +2656,7 @@ async function startServer() {
       });
     }
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action:
         nextStatus === 'Approved'
@@ -2586,10 +2674,10 @@ async function startServer() {
       deliveryLogs: nextLogs,
       storebridgeStatus: nextStoreBridgeOrders.find((o) => o.id === req.params.id)?.status || null,
     });
-  });
+  }));
 
-  app.post('/api/admin/orders/:id/verify', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.post('/api/admin/orders/:id/verify', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const idx = state.orders.findIndex((o) => String(o.id || '') === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Order not found.' });
@@ -2613,7 +2701,7 @@ async function startServer() {
     let nextStoreBridgeOrders = state.storebridge_orders || [];
     const queued = enqueueDeliveriesForOrder({
       order: updatedOrder as unknown as OrderItem,
-      products: catalogProducts(),
+      products: await catalogProducts(),
       existingJobs: nextJobs,
       existingLogs: nextLogs,
     });
@@ -2632,7 +2720,7 @@ async function startServer() {
           ? normalizeStoreBridgeCommandList(updatedOrder.commands)
           : buildCommandsForOrderItems({
               order: updatedOrder as unknown as OrderItem,
-              products: catalogProducts(),
+              products: await catalogProducts(),
             });
       nextStoreBridgeOrders = enqueueStoreBridgeOrder({
         orders: nextStoreBridgeOrders,
@@ -2656,10 +2744,10 @@ async function startServer() {
     state.deliveryJobs = nextJobs;
     state.deliveryLogs = nextLogs;
     state.storebridge_orders = nextStoreBridgeOrders;
-    storePersistence.writeState(state);
+    await storePersistence.writeState(state);
 
     if (prevOrder.userId) {
-      storePersistence.pushNotification({
+      await storePersistence.pushNotification({
         userId: prevOrder.userId,
         title: 'Payment Approved — Queued for Delivery',
         message: `Order ${prevOrder.id} (${prevOrder.productName}) was approved and queued for automatic in-game delivery.`,
@@ -2668,7 +2756,7 @@ async function startServer() {
       });
     }
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'PAYMENT_APPROVED_QUEUED',
       target: prevOrder.id,
@@ -2682,10 +2770,10 @@ async function startServer() {
       deliveryLogs: nextLogs,
       storebridgeStatus: 'PENDING',
     });
-  });
+  }));
 
-  app.post('/api/admin/orders/:id/reject', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.post('/api/admin/orders/:id/reject', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const idx = state.orders.findIndex((o) => String(o.id || '') === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Order not found.' });
@@ -2718,10 +2806,10 @@ async function startServer() {
 
     state.orders[idx] = updatedOrder;
     state.storebridge_orders = rejSb.ok ? rejSb.orders : state.storebridge_orders || [];
-    storePersistence.writeState(state);
+    await storePersistence.writeState(state);
 
     if (prevOrder.userId) {
-      storePersistence.pushNotification({
+      await storePersistence.pushNotification({
         userId: prevOrder.userId,
         title: 'Payment Verification Rejected',
         message: `Order ${prevOrder.id} (${prevOrder.productName}) was rejected. Reason: ${safeReason}`,
@@ -2730,7 +2818,7 @@ async function startServer() {
       });
     }
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'PAYMENT_REJECTED',
       target: prevOrder.id,
@@ -2742,11 +2830,11 @@ async function startServer() {
       order: updatedOrder,
       storebridgeStatus: rejSb.ok ? 'REJECTED' : null,
     });
-  });
+  }));
 
   // Delivery Queue Admin Actions
-  app.post('/api/admin/orders/:id/enqueue-delivery', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.post('/api/admin/orders/:id/enqueue-delivery', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const order = state.orders.find((o) => String(o.id || '') === req.params.id) as unknown as
       | OrderItem
       | undefined;
@@ -2756,16 +2844,16 @@ async function startServer() {
     }
     const enqueued = enqueueDeliveriesForOrder({
       order,
-      products: catalogProducts(),
+      products: await catalogProducts(),
       existingJobs: state.deliveryJobs || [],
       existingLogs: state.deliveryLogs || [],
     });
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       deliveryJobs: enqueued.jobs,
       deliveryLogs: enqueued.logs,
-    });
-    storePersistence.appendActivityLog({
+    }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'DELIVERY_QUEUED',
       target: order.id,
@@ -2777,10 +2865,10 @@ async function startServer() {
       deliveryJobs: enqueued.jobs,
       deliveryLogs: enqueued.logs,
     });
-  });
+  }));
 
-  app.post('/api/admin/deliveries/:jobId/mark-delivered', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.post('/api/admin/deliveries/:jobId/mark-delivered', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const ack = applyDeliveryAcknowledgement({
       jobs: state.deliveryJobs || [],
       logs: state.deliveryLogs || [],
@@ -2809,15 +2897,15 @@ async function startServer() {
       });
     }
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       orders: nextOrders,
       deliveryJobs: ack.jobs,
       deliveryLogs: ack.logs,
-    });
+    }, state);
 
     if (ack.orderFullyDelivered && targetUid) {
-      storePersistence.pushNotification({
+      await storePersistence.pushNotification({
         userId: targetUid,
         title: 'Items Delivered In-Game',
         message: `${ack.updatedJob.productName} has been fulfilled for ${ack.updatedJob.minecraftUsername}.`,
@@ -2826,7 +2914,7 @@ async function startServer() {
       });
     }
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'DELIVERY_MANUAL_COMPLETE',
       target: ack.updatedJob.orderId,
@@ -2839,10 +2927,10 @@ async function startServer() {
       deliveryLogs: ack.logs,
       orders: nextOrders,
     });
-  });
+  }));
 
-  app.post('/api/admin/deliveries/:jobId/retry', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.post('/api/admin/deliveries/:jobId/retry', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const jobs = [...(state.deliveryJobs || [])];
     const idx = jobs.findIndex((j) => j.id === req.params.jobId);
     if (idx === -1) {
@@ -2872,18 +2960,18 @@ async function startServer() {
       },
       ...(state.deliveryLogs || []),
     ].slice(0, 500);
-    storePersistence.writeState({ ...state, deliveryJobs: jobs, deliveryLogs: logs });
+    await storePersistence.writeState({ ...state, deliveryJobs: jobs, deliveryLogs: logs }, state);
     res.json({ ok: true, deliveryJobs: jobs, deliveryLogs: logs });
-  });
+  }));
 
   // Refund Requests Approval / Rejection
-  app.patch('/api/admin/refunds/:id', requireAdminAuth, (req, res) => {
+  app.patch('/api/admin/refunds/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { decision?: 'Approved' | 'Rejected'; adminNote?: string };
     if (body.decision !== 'Approved' && body.decision !== 'Rejected') {
       res.status(400).json({ error: 'decision must be Approved or Rejected.' });
       return;
     }
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const list = [...(state.refundRequests || [])];
     const rIdx = list.findIndex((r) => r.id === req.params.id);
     if (rIdx === -1) {
@@ -2910,13 +2998,13 @@ async function startServer() {
         : o
     );
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       refundRequests: list,
       orders: nextOrders,
-    });
+    }, state);
 
-    storePersistence.pushNotification({
+    await storePersistence.pushNotification({
       userId: updatedRefund.userId,
       title: `Refund ${body.decision}`,
       message: `Your refund request for order ${updatedRefund.orderId} was ${body.decision.toLowerCase()}.${updatedRefund.adminNote ? ` Note: ${updatedRefund.adminNote}` : ''}`,
@@ -2924,7 +3012,7 @@ async function startServer() {
       linkUrl: '/account',
     });
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: `REFUND_${body.decision.toUpperCase()}`,
       target: updatedRefund.orderId,
@@ -2936,16 +3024,16 @@ async function startServer() {
       refundRequests: list,
       orders: nextOrders,
     });
-  });
+  }));
 
   // Server Integration & Secrets Management
-  app.get('/api/admin/integration', requireAdminAuth, (_req, res) => {
-    res.json(buildIntegrationStatus());
-  });
+  app.get('/api/admin/integration', requireAdminAuth, asyncRoute(async (_req, res) => {
+    res.json(await buildIntegrationStatus());
+  }));
 
-  app.post('/api/admin/integration/rotate-key', requireAdminAuth, (req, res) => {
-    const rotated = secretsManager.rotatePluginKey();
-    storePersistence.appendActivityLog({
+  app.post('/api/admin/integration/rotate-key', requireAdminAuth, asyncRoute(async (req, res) => {
+    const rotated = await secretsManager.rotatePluginKey();
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'PLUGIN_KEY_ROTATED',
       target: 'Paper 1.21.6 Bridge',
@@ -2954,43 +3042,43 @@ async function startServer() {
     res.json({
       ok: true,
       newPlaintextKey: rotated.newPlaintextKey,
-      integrationStatus: buildIntegrationStatus(),
+      integrationStatus: await buildIntegrationStatus(),
     });
-  });
+  }));
 
-  app.put('/api/admin/integration/rcon', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/integration/rcon', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { host?: string; port?: number; password?: string };
-    secretsManager.updateRconConfig(body);
-    storePersistence.appendActivityLog({
+    await secretsManager.updateRconConfig(body);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'RCON_SETTINGS_UPDATED',
       target: 'Server Bridge',
       details: 'Updated RCON endpoint configuration',
     });
-    res.json({ ok: true, integrationStatus: buildIntegrationStatus() });
-  });
+    res.json({ ok: true, integrationStatus: await buildIntegrationStatus() });
+  }));
 
   // ========================================================================
   // Admin StoreBridge ("Minecraft Server") Management API
   // ========================================================================
-  app.get('/api/admin/storebridge/status', requireAdminAuth, (_req, res) => {
-    res.json(buildStoreBridgeStatus());
-  });
+  app.get('/api/admin/storebridge/status', requireAdminAuth, asyncRoute(async (_req, res) => {
+    res.json(await buildStoreBridgeStatus());
+  }));
 
-  app.post('/api/admin/storebridge/pairing-code', requireAdminAuth, (req, res) => {
-    secretsManager.regeneratePairingCode();
-    storePersistence.appendActivityLog({
+  app.post('/api/admin/storebridge/pairing-code', requireAdminAuth, asyncRoute(async (req, res) => {
+    await secretsManager.regeneratePairingCode();
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STOREBRIDGE_PAIRING_ROTATED',
       target: 'StoreBridge Plugin',
       details: 'Generated a fresh secret PAIRING_CODE for X-Pairing-Code authentication',
     });
-    res.json({ ok: true, ...buildStoreBridgeStatus() });
-  });
+    res.json({ ok: true, ...(await buildStoreBridgeStatus()) });
+  }));
 
-  app.patch('/api/admin/storebridge/settings', requireAdminAuth, (req, res) => {
+  app.patch('/api/admin/storebridge/settings', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { autoQueueOnUnverifiedOrder?: boolean };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const nextMeta = {
       ...DEFAULT_STOREBRIDGE_META,
       ...(state.storebridgeMeta || {}),
@@ -2998,17 +3086,17 @@ async function startServer() {
         ? { autoQueueOnUnverifiedOrder: Boolean(body.autoQueueOnUnverifiedOrder) }
         : {}),
     };
-    storePersistence.writeState({ ...state, storebridgeMeta: nextMeta });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, storebridgeMeta: nextMeta }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STOREBRIDGE_SETTINGS_UPDATED',
       target: 'StoreBridge Plugin',
       details: `Auto-queue unverified checkout orders: ${nextMeta.autoQueueOnUnverifiedOrder ? 'ON' : 'OFF'}`,
     });
-    res.json({ ok: true, ...buildStoreBridgeStatus() });
-  });
+    res.json({ ok: true, ...(await buildStoreBridgeStatus()) });
+  }));
 
-  app.post('/api/admin/storebridge/test-order', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/storebridge/test-order', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as {
       player?: string;
       productId?: string;
@@ -3020,7 +3108,7 @@ async function startServer() {
       return;
     }
 
-    const products = catalogProducts();
+    const products = await catalogProducts();
     const selectedProd = body.productId
       ? products.find((p) => p.id === body.productId)
       : undefined;
@@ -3039,7 +3127,7 @@ async function startServer() {
       return;
     }
 
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const orderId = `ord_test_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
     const result = enqueueStoreBridgeOrder({
       orders: state.storebridge_orders || [],
@@ -3049,12 +3137,12 @@ async function startServer() {
       commands: rawCmds,
     });
 
-    storePersistence.writeState({
+    await storePersistence.writeState({
       ...state,
       storebridge_orders: result.orders,
-    });
+    }, state);
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STOREBRIDGE_TEST_ORDER',
       target: result.order.id,
@@ -3064,45 +3152,45 @@ async function startServer() {
     res.status(200).json({
       ok: true,
       order: result.order,
-      ...buildStoreBridgeStatus(),
+      ...(await buildStoreBridgeStatus()),
     });
-  });
+  }));
 
-  app.delete('/api/admin/storebridge/orders/:id', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.delete('/api/admin/storebridge/orders/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const nextOrders = (state.storebridge_orders || []).filter((o) => o.id !== req.params.id);
-    storePersistence.writeState({ ...state, storebridge_orders: nextOrders });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, storebridge_orders: nextOrders }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STOREBRIDGE_ORDER_DELETED',
       target: req.params.id,
       details: `Removed StoreBridge queue order ${req.params.id}`,
     });
-    res.json({ ok: true, ...buildStoreBridgeStatus() });
-  });
+    res.json({ ok: true, ...(await buildStoreBridgeStatus()) });
+  }));
 
-  app.delete('/api/admin/storebridge/linked-accounts/:id', requireAdminAuth, (req, res) => {
-    const state = storePersistence.readState();
+  app.delete('/api/admin/storebridge/linked-accounts/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    const state = await storePersistence.readState();
     const target = (state.linked_accounts || []).find((a) => a.id === req.params.id);
     const nextLinks = (state.linked_accounts || []).filter((a) => a.id !== req.params.id);
-    storePersistence.writeState({ ...state, linked_accounts: nextLinks });
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState({ ...state, linked_accounts: nextLinks }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STOREBRIDGE_ACCOUNT_UNLINKED',
       target: target?.minecraft_username || req.params.id,
       details: `Unlinked Minecraft account ${target?.minecraft_username || req.params.id}`,
     });
-    res.json({ ok: true, ...buildStoreBridgeStatus() });
-  });
+    res.json({ ok: true, ...(await buildStoreBridgeStatus()) });
+  }));
 
   // ========================================================================
   // Admin eSewa (Nepal) Gateway Configuration & Orders API
   // ========================================================================
-  app.get('/api/admin/esewa/config', requireAdminAuth, (_req, res) => {
-    res.json(buildEsewaAdminStatus());
-  });
+  app.get('/api/admin/esewa/config', requireAdminAuth, asyncRoute(async (_req, res) => {
+    res.json(await buildEsewaAdminStatus());
+  }));
 
-  app.post('/api/admin/esewa/config', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/esewa/config', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as {
       merchantCode?: string;
       secretKey?: string;
@@ -3117,44 +3205,44 @@ async function startServer() {
       return;
     }
 
-    secretsManager.updateEsewaConfig({
+    await secretsManager.updateEsewaConfig({
       merchantCode,
       secretKey,
       mode,
     });
-    const status = buildEsewaAdminStatus();
-    storePersistence.appendActivityLog({
+    const status = await buildEsewaAdminStatus();
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'ESEWA_CONFIG_UPDATED',
       target: 'eSewa Gateway',
       details: `Updated eSewa v2 config (${status.mode} mode, configured: ${status.configured ? 'yes' : 'no'})`,
     });
     res.json({ ok: true, ...status });
-  });
+  }));
 
-  app.get('/api/admin/esewa/orders', requireAdminAuth, (_req, res) => {
-    const state = storePersistence.readState();
+  app.get('/api/admin/esewa/orders', requireAdminAuth, asyncRoute(async (_req, res) => {
+    const state = await storePersistence.readState();
     const orders = (state.storebridge_orders || []).filter(
       (o) => Boolean(o.transaction_uuid) || typeof o.amount_npr === 'number'
     );
     res.json({ orders });
-  });
+  }));
 
   // Database Backup & Restore
-  app.get('/api/admin/backup', requireAdminAuth, (req, res) => {
-    storePersistence.appendActivityLog({
+  app.get('/api/admin/backup', requireAdminAuth, asyncRoute(async (req, res) => {
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'BACKUP_EXPORTED',
       target: 'Store Database',
       details: 'Exported full JSON snapshot of store state',
     });
-    res.json(storePersistence.exportBackupPayload());
-  });
+    res.json(await storePersistence.exportBackupPayload());
+  }));
 
-  app.post('/api/admin/backup/restore', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/backup/restore', requireAdminAuth, asyncRoute(async (req, res) => {
     try {
-      storePersistence.importBackupPayload(req.body);
-      storePersistence.appendActivityLog({
+      await storePersistence.importBackupPayload(req.body);
+      await storePersistence.appendActivityLog({
         actorEmail: actorOf(req),
         action: 'BACKUP_RESTORED',
         target: 'Store Database',
@@ -3166,15 +3254,15 @@ async function startServer() {
         error: err instanceof Error ? err.message : 'Invalid backup payload.',
       });
     }
-  });
+  }));
 
-  app.patch('/api/admin/users/:uid/status', requireAdminAuth, (req, res) => {
+  app.patch('/api/admin/users/:uid/status', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { status?: 'Active' | 'Suspended' };
     if (body.status !== 'Active' && body.status !== 'Suspended') {
       res.status(400).json({ error: 'Status must be Active or Suspended.' });
       return;
     }
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const idx = state.users.findIndex((u) => String(u.uid || '') === req.params.uid);
     if (idx === -1) {
       res.status(404).json({ error: 'User not found.' });
@@ -3185,97 +3273,97 @@ async function startServer() {
       status: body.status,
       updatedAt: new Date().toISOString(),
     };
-    storePersistence.writeState(state);
-    storePersistence.appendActivityLog({
+    await storePersistence.writeState(state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'USER_STATUS_CHANGED',
       target: String(state.users[idx].email || req.params.uid),
       details: `Set player account status to ${body.status}`,
     });
     res.json({ ok: true, user: state.users[idx] });
-  });
+  }));
 
-  app.put('/api/admin/staff/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/staff/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const item: Record<string, unknown> = {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    storePersistence.upsertCollectionItem('staff', item, 'id');
-    storePersistence.appendActivityLog({
+    await storePersistence.upsertCollectionItem('staff', item, 'id');
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STAFF_SAVED',
       target: String(item.name || req.params.id),
       details: `Saved staff profile (${String(item.role || '')})`,
     });
     res.json({ ok: true, item });
-  });
+  }));
 
-  app.delete('/api/admin/staff/:id', requireAdminAuth, (req, res) => {
-    storePersistence.deleteCollectionItem('staff', req.params.id);
-    storePersistence.appendActivityLog({
+  app.delete('/api/admin/staff/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    await storePersistence.deleteCollectionItem('staff', req.params.id);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STAFF_DELETED',
       target: req.params.id,
       details: `Removed staff profile ${req.params.id}`,
     });
     res.json({ ok: true });
-  });
+  }));
 
-  app.put('/api/admin/wiki/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/wiki/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const item: Record<string, unknown> = {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    storePersistence.upsertCollectionItem('wikiArticles', item, 'id');
-    storePersistence.appendActivityLog({
+    await storePersistence.upsertCollectionItem('wikiArticles', item, 'id');
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'WIKI_SAVED',
       target: String(item.title || req.params.id),
       details: `Saved wiki guide (${req.params.id})`,
     });
     res.json({ ok: true, item });
-  });
+  }));
 
-  app.delete('/api/admin/wiki/:id', requireAdminAuth, (req, res) => {
-    storePersistence.deleteCollectionItem('wikiArticles', req.params.id);
-    storePersistence.appendActivityLog({
+  app.delete('/api/admin/wiki/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    await storePersistence.deleteCollectionItem('wikiArticles', req.params.id);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'WIKI_DELETED',
       target: req.params.id,
       details: `Deleted wiki guide ${req.params.id}`,
     });
     res.json({ ok: true });
-  });
+  }));
 
-  app.put('/api/admin/rules/:id', requireAdminAuth, (req, res) => {
+  app.put('/api/admin/rules/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const item: Record<string, unknown> = {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    storePersistence.upsertCollectionItem('rules', item, 'id');
-    storePersistence.appendActivityLog({
+    await storePersistence.upsertCollectionItem('rules', item, 'id');
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'RULE_SAVED',
       target: String(item.title || req.params.id),
       details: `Saved server rule (${req.params.id})`,
     });
     res.json({ ok: true, item });
-  });
+  }));
 
-  app.delete('/api/admin/rules/:id', requireAdminAuth, (req, res) => {
-    storePersistence.deleteCollectionItem('rules', req.params.id);
-    storePersistence.appendActivityLog({
+  app.delete('/api/admin/rules/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+    await storePersistence.deleteCollectionItem('rules', req.params.id);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'RULE_DELETED',
       target: req.params.id,
       details: `Deleted server rule ${req.params.id}`,
     });
     res.json({ ok: true });
-  });
+  }));
 
-  app.patch('/api/admin/tickets/:id', requireAdminAuth, (req, res) => {
+  app.patch('/api/admin/tickets/:id', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { status?: string; adminReply?: string };
-    const state = storePersistence.readState();
+    const state = await storePersistence.readState();
     const idx = state.supportTickets.findIndex((t) => String(t.id || '') === req.params.id);
     if (idx === -1) {
       res.status(404).json({ error: 'Ticket not found.' });
@@ -3288,10 +3376,10 @@ async function startServer() {
       ...(body.adminReply !== undefined ? { adminReply: body.adminReply } : {}),
       updatedAt: new Date().toISOString(),
     };
-    storePersistence.writeState(state);
+    await storePersistence.writeState(state);
 
     if (typeof existing.userId === 'string' && existing.userId) {
-      storePersistence.pushNotification({
+      await storePersistence.pushNotification({
         userId: existing.userId,
         title: `Support Ticket Updated`,
         message: `Ticket "${String(existing.subject || existing.id)}" is now ${body.status || existing.status}.`,
@@ -3300,19 +3388,19 @@ async function startServer() {
       });
     }
 
-    storePersistence.appendActivityLog({
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'TICKET_UPDATED',
       target: req.params.id,
       details: `Updated ticket ${req.params.id} to ${body.status || state.supportTickets[idx].status}`,
     });
     res.json({ ok: true, ticket: state.supportTickets[idx] });
-  });
+  }));
 
-  app.post('/api/admin/seed-defaults', requireAdminAuth, (req, res) => {
+  app.post('/api/admin/seed-defaults', requireAdminAuth, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as Record<string, unknown>;
-    const state = storePersistence.readState();
-    storePersistence.writeState({
+    const state = await storePersistence.readState();
+    await storePersistence.writeState({
       ...state,
       siteConfig: (body.siteConfig as Record<string, unknown>) || state.siteConfig,
       categories: Array.isArray(body.categories) ? body.categories : state.categories,
@@ -3321,14 +3409,24 @@ async function startServer() {
       staff: Array.isArray(body.staff) ? body.staff : state.staff,
       wikiArticles: Array.isArray(body.wikiArticles) ? body.wikiArticles : state.wikiArticles,
       rules: Array.isArray(body.rules) ? body.rules : state.rules,
-    });
-    storePersistence.appendActivityLog({
+    }, state);
+    await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'DEFAULTS_SYNCED',
       target: 'Catalog & Content',
       details: 'Synchronized default VOLEXMC store catalog and rules',
     });
     res.json({ ok: true });
+  }));
+
+  // Express error middleware: returns clean JSON 503 for Firestore errors
+  // without silently overwriting or falling back to default data.
+  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const dbErr = formatDatabaseError(err);
+    console.error(`[API Error] ${dbErr.code}:`, err instanceof Error ? err.message : err);
+    if (!res.headersSent) {
+      res.status(dbErr.status).json({ error: dbErr.error, code: dbErr.code });
+    }
   });
 
   if (!IS_PROD) {
