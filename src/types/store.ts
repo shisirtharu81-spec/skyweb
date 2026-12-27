@@ -258,6 +258,9 @@ export interface ServerIntegrationStatus {
   tps: number | null;
   onlinePlayersReported: number | null;
   maskedPluginKey: string;
+  pluginKeyConfigured?: boolean;
+  missingEnvVars?: string[];
+  warnings?: string[];
   rconConfigured: boolean;
   rconHostMasked: string;
   rconPort: number | null;
@@ -531,6 +534,9 @@ export interface StoreBridgeStatus {
   lastPluginEndpoint: string | null;
   pairingCode: string;
   maskedPairingCode: string;
+  pairingCodeConfigured?: boolean;
+  missingEnvVars?: string[];
+  warnings?: string[];
   autoQueueOnUnverifiedOrder: boolean;
   pendingPaymentCount?: number;
   awaitingVerificationCount?: number;
@@ -546,9 +552,13 @@ export interface StoreBridgeStatus {
 export interface EsewaConfigStatus {
   configured: boolean;
   mode: 'sandbox' | 'production';
+  modeValid?: boolean;
   merchantCode: string;
   merchantCodeMasked: string;
   secretConfigured: boolean;
+  missingEnvVars?: string[];
+  warnings?: string[];
+  configError?: string | null;
   formUrl: string;
   statusCheckUrl: string;
   successCallbackPath: string;
@@ -558,6 +568,7 @@ export interface EsewaConfigStatus {
 export interface EsewaPublicStatus {
   configured: boolean;
   mode: 'sandbox' | 'production';
+  modeValid?: boolean;
 }
 
 export interface EsewaInitiateResponse {

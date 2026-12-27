@@ -12,6 +12,7 @@ import {
   normalizeEsewaMode,
   parseEsewaAmount,
   signEsewaV2Message,
+  validateEsewaEnv,
   verifyEsewaCallbackSignature,
   verifyEsewaTransactionStatus,
 } from './esewaService.ts';
@@ -242,4 +243,40 @@ test('verifyEsewaTransactionStatus checks COMPLETE status, amount, UUID, and mer
   assert.equal(isEsewaTerminalFailureStatus('AMOUNT_MISMATCH'), true);
   assert.equal(isEsewaTerminalFailureStatus('PENDING'), false);
   assert.equal(isEsewaTerminalFailureStatus('COMPLETE'), false);
+});
+
+test('validateEsewaEnv strictly validates env vars without fabricating credentials', () => {
+  const missingBoth = validateEsewaEnv({});
+  assert.equal(missingBoth.configured, false);
+  assert.equal(missingBoth.mode, 'sandbox');
+  assert.equal(missingBoth.modeValid, true);
+  assert.deepEqual(missingBoth.missingVars, ['ESEWA_MERCHANT_CODE', 'ESEWA_SECRET_KEY']);
+  assert.ok(missingBoth.error);
+
+  const partial = validateEsewaEnv({
+    ESEWA_MERCHANT_CODE: 'EPAYTEST',
+    ESEWA_MODE: 'sandbox',
+  });
+  assert.equal(partial.configured, false);
+  assert.deepEqual(partial.missingVars, ['ESEWA_SECRET_KEY']);
+
+  const badMode = validateEsewaEnv({
+    ESEWA_MERCHANT_CODE: 'EPAYTEST',
+    ESEWA_SECRET_KEY: SANDBOX_SECRET,
+    ESEWA_MODE: 'staging',
+  });
+  assert.equal(badMode.configured, false);
+  assert.equal(badMode.modeValid, false);
+  assert.match(badMode.error || '', /Invalid ESEWA_MODE/);
+
+  const validProd = validateEsewaEnv({
+    ESEWA_MERCHANT_CODE: 'PROD_MERCH',
+    ESEWA_SECRET_KEY: 'prod-secret',
+    ESEWA_MODE: 'production',
+  });
+  assert.equal(validProd.configured, true);
+  assert.equal(validProd.mode, 'production');
+  assert.equal(validProd.modeValid, true);
+  assert.deepEqual(validProd.missingVars, []);
+  assert.equal(validProd.error, null);
 });

@@ -352,6 +352,23 @@ export function AdminStoreBridgeTab({
           </div>
         )}
 
+        {bridge && bridge.pairingCodeConfigured === false && (
+          <div role="alert" className="p-3 rounded-xl bg-amber-500/12 border border-amber-400/40 text-xs text-amber-100">
+            <strong className="font-semibold">Configuration required:</strong>{' '}
+            Missing <code className="font-mono-nums">PAIRING_CODE</code>. Set{' '}
+            <code className="font-mono-nums">PAIRING_CODE</code> in your server environment
+            variables (or generate one below) before connecting the Minecraft plugin.
+          </div>
+        )}
+
+        {bridge && bridge.warnings && bridge.warnings.length > 0 && (
+          <div className="p-3 rounded-xl bg-white/5 border border-white/10 text-[11px] text-amber-200/90 space-y-1">
+            {bridge.warnings.map((w) => (
+              <div key={w}>{w}</div>
+            ))}
+          </div>
+        )}
+
         {/* Quick Stats */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
           <div className="p-3.5 rounded-xl bg-[#070918] border border-white/10">

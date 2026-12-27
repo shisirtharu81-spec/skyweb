@@ -3,11 +3,23 @@ import type { OrderItem, OrderLineItem, ProductItem } from '../src/types/store.t
 import { sanitizeSlugId, validateMinecraftUsername } from '../src/utils/storeLogic.ts';
 
 export const STOREBRIDGE_ONLINE_WINDOW_MS = 30_000;
-export const AUTH_CODE_TTL_MS = 10 * 60 * 1000;
+export const AUTH_CODE_TTL_MS = 15 * 60 * 1000;
+export const AUTH_CODE_CLOCK_SKEW_MS = 60 * 1000;
 export const AUTH_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const MAX_COMMANDS_PER_ORDER = 24;
 export const MAX_COMMANDS_PER_PRODUCT = 12;
 export const MAX_COMMAND_LENGTH = 220;
+
+export type AuthCodeStatus = 'pending' | 'used' | 'expired' | 'superseded';
+
+export type AuthCodeErrorReason =
+  | 'NOT_FOUND'
+  | 'ALREADY_USED'
+  | 'EXPIRED'
+  | 'INVALID_API_KEY'
+  | 'INVALID_CODE_FORMAT'
+  | 'INVALID_UUID'
+  | 'INVALID_PLAYER';
 
 export interface LinkedAccountRecord {
   id: string;
@@ -15,6 +27,7 @@ export interface LinkedAccountRecord {
   minecraft_username: string;
   user_id: string;
   linked_at: string;
+  linkedAt?: unknown;
 }
 
 export interface AuthCodeRecord {
@@ -22,8 +35,15 @@ export interface AuthCodeRecord {
   user_id: string;
   minecraft_username: string;
   expires_at: string;
+  expiresAt?: unknown;
   used: boolean;
+  status?: AuthCodeStatus;
   created_at: string;
+  createdAt?: unknown;
+  used_at?: string | null;
+  usedAt?: unknown;
+  linked_uuid?: string | null;
+  updatedAt?: unknown;
 }
 
 export type StoreBridgeOrderStatus =
@@ -95,6 +115,90 @@ export function normalizeMinecraftUuid(raw: string): string {
   return `${clean.slice(0, 8)}-${clean.slice(8, 12)}-${clean.slice(12, 16)}-${clean.slice(16, 20)}-${clean.slice(20)}`;
 }
 
+/**
+ * Normalizes a player-entered pairing code: uppercase, trimmed, strips spaces and dashes.
+ */
+export function normalizeAuthCode(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().toUpperCase().replace(/[\s-]+/g, '');
+}
+
+/**
+ * Safely parses ISO strings, epoch numbers, Date objects, Firestore Timestamp instances,
+ * and serialized Timestamp plain objects ({ seconds, nanoseconds } / { _seconds, _nanoseconds }).
+ */
+export function parseFirestoreTimestampMs(value: unknown): number {
+  if (value === null || value === undefined) return Number.NaN;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : Number.NaN;
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : Number.NaN;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return Number.NaN;
+    const ms = new Date(trimmed).getTime();
+    return Number.isFinite(ms) ? ms : Number.NaN;
+  }
+  if (typeof value === 'object') {
+    const obj = value as {
+      toMillis?: () => number;
+      toDate?: () => Date;
+      seconds?: unknown;
+      nanoseconds?: unknown;
+      _seconds?: unknown;
+      _nanoseconds?: unknown;
+    };
+    if (typeof obj.toMillis === 'function') {
+      const ms = obj.toMillis();
+      return Number.isFinite(ms) ? ms : Number.NaN;
+    }
+    if (typeof obj.toDate === 'function') {
+      const ms = obj.toDate().getTime();
+      return Number.isFinite(ms) ? ms : Number.NaN;
+    }
+    const sec =
+      typeof obj.seconds === 'number'
+        ? obj.seconds
+        : typeof obj._seconds === 'number'
+          ? obj._seconds
+          : Number.NaN;
+    if (Number.isFinite(sec)) {
+      const nanos =
+        typeof obj.nanoseconds === 'number'
+          ? obj.nanoseconds
+          : typeof obj._nanoseconds === 'number'
+            ? obj._nanoseconds
+            : 0;
+      return sec * 1000 + Math.floor(nanos / 1_000_000);
+    }
+  }
+  return Number.NaN;
+}
+
+/**
+ * Resolves the effective expiry timestamp (ms) for an auth code document,
+ * checking camelCase Firestore Timestamp fields first, then legacy snake_case ISO strings,
+ * and finally falling back to createdAt + AUTH_CODE_TTL_MS if expiry was omitted.
+ */
+export function resolveAuthCodeExpiryMs(record: Partial<AuthCodeRecord>): {
+  createdMs: number;
+  expiresMs: number;
+  usedFallbackExpiry: boolean;
+} {
+  const createdMs = parseFirestoreTimestampMs(record.createdAt ?? record.created_at);
+  const explicitExpiresMs = parseFirestoreTimestampMs(record.expiresAt ?? record.expires_at);
+  if (Number.isFinite(explicitExpiresMs)) {
+    return { createdMs, expiresMs: explicitExpiresMs, usedFallbackExpiry: false };
+  }
+  if (Number.isFinite(createdMs)) {
+    return { createdMs, expiresMs: createdMs + AUTH_CODE_TTL_MS, usedFallbackExpiry: true };
+  }
+  return { createdMs, expiresMs: Number.NaN, usedFallbackExpiry: false };
+}
+
 export function normalizeSingleCommand(raw: string): string {
   return String(raw || '')
     .replace(/[\r\n\0]+/g, ' ')
@@ -157,18 +261,20 @@ export function issueAuthCode(params: {
   const expiresAt = new Date(nowMs + AUTH_CODE_TTL_MS).toISOString();
   const pruneCutoff = nowMs - 24 * 60 * 60 * 1000;
 
-  // Prune old records and mark any previous active code for this user as used
+  // Prune old records and mark any previous active code for this user as superseded
   const kept = params.authCodes
     .filter((entry) => {
-      const exp = new Date(entry.expires_at).getTime();
-      return Number.isFinite(exp) && exp > pruneCutoff;
+      const { expiresMs } = resolveAuthCodeExpiryMs(entry);
+      return Number.isFinite(expiresMs) && expiresMs > pruneCutoff;
     })
     .map((entry) =>
-      entry.user_id === params.userId && !entry.used ? { ...entry, used: true } : entry
+      entry.user_id === params.userId && !entry.used
+        ? { ...entry, used: true, status: 'superseded' as AuthCodeStatus }
+        : entry
     );
 
   const activeCodes = new Set(
-    kept.filter((entry) => !entry.used).map((entry) => entry.code.toUpperCase())
+    kept.filter((entry) => !entry.used).map((entry) => normalizeAuthCode(entry.code))
   );
   const code = generateLinkCode(activeCodes);
   const cleanIgn = (params.minecraftUsername || '').trim().slice(0, 16);
@@ -178,8 +284,11 @@ export function issueAuthCode(params: {
     user_id: params.userId,
     minecraft_username: cleanIgn,
     expires_at: expiresAt,
+    expiresAt,
     used: false,
+    status: 'pending',
     created_at: createdAt,
+    createdAt,
   };
 
   return {
@@ -195,20 +304,24 @@ export function verifyAuthCodeAndLink(params: {
   player: unknown;
   code: unknown;
   nowMs?: number;
+  clockSkewMs?: number;
 }): {
   ok: boolean;
   status: number;
+  reason?: AuthCodeErrorReason;
   error?: string;
   authCodes: AuthCodeRecord[];
   linkedAccounts: LinkedAccountRecord[];
   linkedAccount?: LinkedAccountRecord;
 } {
   const nowMs = params.nowMs ?? Date.now();
+  const skewMs = params.clockSkewMs ?? AUTH_CODE_CLOCK_SKEW_MS;
 
   if (!isValidMinecraftUuid(params.uuid)) {
     return {
       ok: false,
       status: 400,
+      reason: 'INVALID_UUID',
       error: 'A valid Minecraft UUID is required.',
       authCodes: params.authCodes,
       linkedAccounts: params.linkedAccounts,
@@ -220,51 +333,59 @@ export function verifyAuthCodeAndLink(params: {
     return {
       ok: false,
       status: 400,
+      reason: 'INVALID_PLAYER',
       error: playerCheck.error || 'A valid Minecraft username is required.',
       authCodes: params.authCodes,
       linkedAccounts: params.linkedAccounts,
     };
   }
 
-  const normalizedCode = typeof params.code === 'string' ? params.code.trim().toUpperCase() : '';
+  const normalizedCode = normalizeAuthCode(params.code);
   if (!/^[A-Z0-9]{6}$/.test(normalizedCode)) {
     return {
       ok: false,
       status: 400,
-      error: 'Auth code must be a 6-character uppercase code.',
+      reason: 'INVALID_CODE_FORMAT',
+      error: 'Auth code must be a 6-character alphanumeric code.',
       authCodes: params.authCodes,
       linkedAccounts: params.linkedAccounts,
     };
   }
 
-  const idx = params.authCodes.findIndex((entry) => entry.code.toUpperCase() === normalizedCode);
+  const idx = params.authCodes.findIndex((entry) => normalizeAuthCode(entry.code) === normalizedCode);
   if (idx === -1) {
     return {
       ok: false,
-      status: 400,
-      error: 'Invalid linking code.',
+      status: 404,
+      reason: 'NOT_FOUND',
+      error: 'Pairing code not found. Double-check the code or generate a new one from your dashboard.',
       authCodes: params.authCodes,
       linkedAccounts: params.linkedAccounts,
     };
   }
 
   const target = params.authCodes[idx];
-  if (target.used) {
+  if (target.used || target.status === 'used' || target.status === 'superseded') {
     return {
       ok: false,
-      status: 400,
-      error: 'This linking code has already been used.',
+      status: 409,
+      reason: 'ALREADY_USED',
+      error:
+        target.status === 'superseded'
+          ? 'This pairing code was replaced by a newer code. Use your latest code.'
+          : 'This pairing code has already been used.',
       authCodes: params.authCodes,
       linkedAccounts: params.linkedAccounts,
     };
   }
 
-  const expiresMs = new Date(target.expires_at).getTime();
-  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) {
+  const { expiresMs } = resolveAuthCodeExpiryMs(target);
+  if (target.status === 'expired' || (Number.isFinite(expiresMs) && nowMs > expiresMs + skewMs)) {
     return {
       ok: false,
-      status: 400,
-      error: 'This linking code has expired. Generate a new code from your account page.',
+      status: 410,
+      reason: 'EXPIRED',
+      error: 'This pairing code has expired (codes last 15 minutes). Generate a new code from your dashboard.',
       authCodes: params.authCodes,
       linkedAccounts: params.linkedAccounts,
     };
@@ -278,6 +399,10 @@ export function verifyAuthCodeAndLink(params: {
       ? {
           ...entry,
           used: true,
+          status: 'used' as AuthCodeStatus,
+          used_at: nowIso,
+          usedAt: nowIso,
+          linked_uuid: normalizedUuid,
           minecraft_username: playerCheck.cleaned,
         }
       : entry

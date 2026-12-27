@@ -226,22 +226,45 @@ export function createSecretsManager(dataDir?: string) {
 
 export interface OptionalIntegrationEnvStatus {
   esewaConfigured: boolean;
+  esewaModeValid: boolean;
   pluginKeyConfigured: boolean;
   pairingCodeConfigured: boolean;
+  missingVars: string[];
+  warnings: string[];
   anyConfigured: boolean;
 }
 
-export function getOptionalIntegrationEnvStatus(): OptionalIntegrationEnvStatus {
-  const esewaConfigured = Boolean(
-    (process.env.ESEWA_MERCHANT_CODE || '').trim() &&
-      (process.env.ESEWA_SECRET_KEY || '').trim()
-  );
-  const pluginKeyConfigured = Boolean((process.env.MINECRAFT_PLUGIN_API_KEY || '').trim());
-  const pairingCodeConfigured = Boolean((process.env.PAIRING_CODE || '').trim());
+export function getOptionalIntegrationEnvStatus(
+  env: NodeJS.ProcessEnv = process.env
+): OptionalIntegrationEnvStatus {
+  const merchantCode = (env.ESEWA_MERCHANT_CODE || '').trim();
+  const secretKey = (env.ESEWA_SECRET_KEY || '').trim();
+  const rawMode = (env.ESEWA_MODE || '').trim().toLowerCase();
+  const esewaModeValid = rawMode === '' || rawMode === 'sandbox' || rawMode === 'production';
+  const esewaConfigured = Boolean(merchantCode && secretKey && esewaModeValid);
+  const pluginKeyConfigured = Boolean((env.MINECRAFT_PLUGIN_API_KEY || '').trim());
+  const pairingCodeConfigured = Boolean((env.PAIRING_CODE || '').trim());
+
+  const missingVars: string[] = [];
+  const warnings: string[] = [];
+  if (!merchantCode) missingVars.push('ESEWA_MERCHANT_CODE');
+  if (!secretKey) missingVars.push('ESEWA_SECRET_KEY');
+  if (!esewaModeValid) {
+    warnings.push(`Invalid ESEWA_MODE "${rawMode}". Expected "sandbox" or "production".`);
+  }
+  if (!pluginKeyConfigured) missingVars.push('MINECRAFT_PLUGIN_API_KEY');
+  if (!pairingCodeConfigured) missingVars.push('PAIRING_CODE');
+  if (!(env.PLUGIN_CORS_ORIGINS || '').trim()) {
+    warnings.push('PLUGIN_CORS_ORIGINS is unset; only same-origin browser requests are allowed for /api/plugin.');
+  }
+
   return {
     esewaConfigured,
+    esewaModeValid,
     pluginKeyConfigured,
     pairingCodeConfigured,
+    missingVars,
+    warnings,
     anyConfigured: esewaConfigured || pluginKeyConfigured || pairingCodeConfigured,
   };
 }
@@ -249,15 +272,13 @@ export function getOptionalIntegrationEnvStatus(): OptionalIntegrationEnvStatus 
 /**
  * Firestore-backed secrets manager eliminating `.data/server-secrets.json`.
  * Environment variables always take precedence over stored values.
+ * Never fabricates unreachable random plugin/pairing keys on read when unconfigured.
  */
 export function createFirestoreSecretsManager(db: import('firebase-admin/firestore').Firestore) {
   const secretsPath = 'serverMeta/secrets';
   const docRef = db.collection('serverMeta').doc('secrets');
 
-  function buildFromEnvAndStored(parsed: Partial<ServerIntegrationSecrets>): {
-    secrets: ServerIntegrationSecrets;
-    needsPersist: boolean;
-  } {
+  function buildFromEnvAndStored(parsed: Partial<ServerIntegrationSecrets>): ServerIntegrationSecrets {
     const envKey = (process.env.MINECRAFT_PLUGIN_API_KEY || '').trim();
     const envPairing = (process.env.PAIRING_CODE || '').trim();
     const envEsewaMerchant = (process.env.ESEWA_MERCHANT_CODE || '').trim();
@@ -267,9 +288,6 @@ export function createFirestoreSecretsManager(db: import('firebase-admin/firesto
     const storedPluginKey = typeof parsed.pluginApiKey === 'string' ? parsed.pluginApiKey.trim() : '';
     const storedPairing = typeof parsed.pairingCode === 'string' ? parsed.pairingCode.trim() : '';
 
-    const pluginApiKey =
-      envKey || storedPluginKey || `vlx_live_${crypto.randomBytes(20).toString('hex')}`;
-    const pairingCode = envPairing || storedPairing || generatePairingCode();
     const esewaMode: 'sandbox' | 'production' =
       envEsewaModeRaw === 'production' || envEsewaModeRaw === 'sandbox'
         ? envEsewaModeRaw
@@ -277,9 +295,9 @@ export function createFirestoreSecretsManager(db: import('firebase-admin/firesto
           ? 'production'
           : 'sandbox';
 
-    const secrets: ServerIntegrationSecrets = {
-      pluginApiKey,
-      pairingCode,
+    return {
+      pluginApiKey: envKey || storedPluginKey,
+      pairingCode: envPairing || storedPairing,
       esewaMerchantCode:
         envEsewaMerchant ||
         (typeof parsed.esewaMerchantCode === 'string' ? parsed.esewaMerchantCode.trim() : ''),
@@ -293,19 +311,16 @@ export function createFirestoreSecretsManager(db: import('firebase-admin/firesto
       updatedAt:
         typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
     };
+  }
 
-    const needsPersist = (!storedPluginKey && !envKey) || (!storedPairing && !envPairing);
-    return { secrets, needsPersist };
+  function buildEnvOnlySecrets(): ServerIntegrationSecrets {
+    return buildFromEnvAndStored({});
   }
 
   async function readSecrets(): Promise<ServerIntegrationSecrets> {
     const snap = await withFirestoreContext('get', secretsPath, () => docRef.get());
     const parsed = snap.exists ? (snap.data() as Partial<ServerIntegrationSecrets>) : {};
-    const { secrets, needsPersist } = buildFromEnvAndStored(parsed);
-    if (!snap.exists || needsPersist) {
-      await writeSecrets(secrets);
-    }
-    return secrets;
+    return buildFromEnvAndStored(parsed);
   }
 
   async function writeSecrets(
@@ -401,15 +416,22 @@ export function createFirestoreSecretsManager(db: import('firebase-admin/firesto
 
   return {
     readSecrets,
+    buildEnvOnlySecrets,
     rotatePluginKey,
     regeneratePairingCode,
     updateRconConfig,
     updateEsewaConfig,
     getEsewaConfig,
-    verifyPluginKey: async (provided: string | undefined) =>
-      verifyTimingSafeKey(provided, (await readSecrets()).pluginApiKey),
-    verifyPairingCode: async (provided: string | undefined) =>
-      verifyTimingSafeKey(provided, (await readSecrets()).pairingCode),
+    verifyPluginKey: async (provided: string | undefined) => {
+      const secrets = await readSecrets();
+      if (!secrets.pluginApiKey) return false;
+      return verifyTimingSafeKey(provided, secrets.pluginApiKey);
+    },
+    verifyPairingCode: async (provided: string | undefined) => {
+      const secrets = await readSecrets();
+      if (!secrets.pairingCode) return false;
+      return verifyTimingSafeKey(provided, secrets.pairingCode);
+    },
   };
 }
 

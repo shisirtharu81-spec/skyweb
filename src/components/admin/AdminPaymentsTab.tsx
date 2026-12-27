@@ -1,5 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   CreditCard,
   Eye,
@@ -12,7 +13,12 @@ import {
 } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { useToast } from '../ToastProvider';
-import type { OrderItem, PaymentMethodItem, PaymentType } from '../../types/store';
+import type {
+  EsewaConfigStatus,
+  OrderItem,
+  PaymentMethodItem,
+  PaymentType,
+} from '../../types/store';
 import { compressImageToDataUrl } from '../../utils/imageHelpers';
 import {
   convertInrAmount,
@@ -46,11 +52,44 @@ export function AdminPaymentsTab({
     orders,
     paymentMethods,
     nprPerInrRate,
+    adminFetch,
     savePaymentMethod,
     approveManualPayment,
     rejectManualPayment,
   } = useStore();
   const { showToast } = useToast();
+
+  const [esewaStatus, setEsewaStatus] = useState<EsewaConfigStatus | null>(null);
+  const [esewaStatusError, setEsewaStatusError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (mode !== 'settings') return;
+    let active = true;
+    void adminFetch('/api/admin/esewa/config')
+      .then(async (res) => {
+        if (!res.ok) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(data.error || `Failed to load eSewa configuration (HTTP ${res.status}).`);
+        }
+        return (await res.json()) as EsewaConfigStatus;
+      })
+      .then((data) => {
+        if (active) {
+          setEsewaStatus(data);
+          setEsewaStatusError(null);
+        }
+      })
+      .catch((err) => {
+        if (active) {
+          setEsewaStatusError(
+            err instanceof Error ? err.message : 'Unable to load eSewa configuration status.'
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [mode, adminFetch]);
 
   const [proofModalOrder, setProofModalOrder] = useState<OrderItem | null>(null);
   const [rejectModalOrder, setRejectModalOrder] = useState<OrderItem | null>(null);
@@ -604,6 +643,74 @@ export function AdminPaymentsTab({
   // PAYMENT SETTINGS MODE
   return (
     <div className="space-y-6">
+      <section className="volex-panel rounded-2xl p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            {esewaStatus?.configured ? (
+              <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0" />
+            )}
+            <div>
+              <h2 className="font-display text-base font-bold text-white">
+                eSewa Direct Gateway Status
+              </h2>
+              <p className="text-xs text-slate-400">
+                Server-side environment status (secret keys are never displayed in the browser).
+              </p>
+            </div>
+          </div>
+          {esewaStatus && (
+            <div className="flex items-center gap-2 text-[11px] font-semibold">
+              <span className="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-200 uppercase">
+                Mode: {esewaStatus.mode}
+              </span>
+              <span
+                className={`px-2.5 py-1 rounded-lg border ${
+                  esewaStatus.configured
+                    ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200'
+                    : 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+                }`}
+              >
+                {esewaStatus.configured ? 'Configured' : 'Not Configured'}
+              </span>
+            </div>
+          )}
+        </div>
+
+        {esewaStatusError && (
+          <div role="alert" className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/35 text-xs text-rose-200">
+            {esewaStatusError}
+          </div>
+        )}
+
+        {esewaStatus && !esewaStatusError && (
+          <div className="space-y-2 text-xs">
+            <div className="text-slate-300">
+              Merchant code:{' '}
+              <span className="font-mono-nums text-white">{esewaStatus.merchantCodeMasked}</span>
+              {' · '}
+              Secret key:{' '}
+              <span className={esewaStatus.secretConfigured ? 'text-emerald-300' : 'text-amber-300'}>
+                {esewaStatus.secretConfigured ? 'Set' : 'Missing'}
+              </span>
+            </div>
+            {esewaStatus.configError && (
+              <div role="alert" className="p-3 rounded-xl bg-amber-500/12 border border-amber-400/35 text-amber-100">
+                {esewaStatus.configError}
+              </div>
+            )}
+            {esewaStatus.warnings && esewaStatus.warnings.length > 0 && (
+              <ul className="space-y-1 text-[11px] text-amber-200/90 list-disc pl-5">
+                {esewaStatus.warnings.map((w) => (
+                  <li key={w}>{w}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+      </section>
+
       <section className="volex-panel rounded-2xl p-5 space-y-4">
         <div className="flex items-center gap-2">
           <CreditCard className="w-5 h-5 text-violet-400" />

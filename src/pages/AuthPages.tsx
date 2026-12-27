@@ -26,6 +26,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const [info, setInfo] = useState('');
 
   const handleGoogleAuth = async () => {
+    if (loading) return;
     setError('');
     setInfo('');
     setLoading(true);
@@ -43,6 +44,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
 
   const handleEmailAuth = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setError('');
     setInfo('');
     if (!email.trim() || password.length < 6) {

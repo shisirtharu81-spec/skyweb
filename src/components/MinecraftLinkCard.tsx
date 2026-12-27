@@ -10,7 +10,13 @@ interface LinkCodePayload {
   command: string;
 }
 
-export function MinecraftLinkCard({ compact = false }: { compact?: boolean }) {
+export function MinecraftLinkCard({
+  compact = false,
+  onAccountChange,
+}: {
+  compact?: boolean;
+  onAccountChange?: (account: LinkedAccountItem | null) => void;
+}) {
   const { user, userProfile, playerFetch } = useStore();
   const { showToast } = useToast();
 
@@ -36,12 +42,13 @@ export function MinecraftLinkCard({ compact = false }: { compact?: boolean }) {
       };
       setLinkedAccount(data.account || null);
       setActiveCode(data.activeCode || null);
+      onAccountChange?.(data.account || null);
     } catch {
       // silent refresh failure
     } finally {
       setLoading(false);
     }
-  }, [user, playerFetch]);
+  }, [user, playerFetch, onAccountChange]);
 
   useEffect(() => {
     void fetchLinkStatus();
@@ -103,6 +110,7 @@ export function MinecraftLinkCard({ compact = false }: { compact?: boolean }) {
       const res = await playerFetch('/api/account/link', { method: 'DELETE' });
       if (!res.ok) throw new Error('Could not unlink account.');
       setLinkedAccount(null);
+      onAccountChange?.(null);
       showToast({ tone: 'info', title: 'Minecraft account unlinked' });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to unlink account.');

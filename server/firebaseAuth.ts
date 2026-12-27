@@ -4,6 +4,19 @@ import { withFirestoreContext } from './firebaseAdmin.ts';
 
 export type UserRole = 'admin' | 'user';
 
+export const BOOTSTRAP_ADMIN_EMAIL = 'shisirtharu81@gmail.com';
+
+export function isNormalizedAdminRole(rawRole: unknown): boolean {
+  return typeof rawRole === 'string' && rawRole.trim().toLowerCase() === 'admin';
+}
+
+export function isBootstrapAdminEmail(email: string | null | undefined): boolean {
+  return (
+    typeof email === 'string' &&
+    email.trim().toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
+  );
+}
+
 export interface FirebaseAuthUser {
   uid: string;
   email: string | null;
@@ -61,14 +74,19 @@ export interface CreateFirebaseAuthOptions {
 
 export function createFirestoreUserRoleReader(db: Firestore): (uid: string) => Promise<UserRole> {
   return async (uid: string): Promise<UserRole> => {
-    const snap = await withFirestoreContext('get', `users/${uid}`, () =>
+    const userSnap = await withFirestoreContext('get', `users/${uid}`, () =>
       db.collection('users').doc(uid).get()
     );
-    if (!snap.exists) {
-      return 'user';
+    if (userSnap.exists && isNormalizedAdminRole(userSnap.data()?.role)) {
+      return 'admin';
     }
-    const rawRole = snap.data()?.role;
-    return rawRole === 'admin' ? 'admin' : 'user';
+    const adminSnap = await withFirestoreContext('get', `admins/${uid}`, () =>
+      db.collection('admins').doc(uid).get()
+    );
+    if (adminSnap.exists) {
+      return 'admin';
+    }
+    return 'user';
   };
 }
 
@@ -121,7 +139,11 @@ export function createFirebaseAuthMiddleware(options: CreateFirebaseAuthOptions)
       return;
     }
 
-    const email = typeof decoded.email === 'string' ? decoded.email : null;
+    const email = typeof decoded.email === 'string' ? decoded.email.trim() : null;
+    const emailVerified = Boolean(decoded.email_verified);
+    if (role !== 'admin' && isBootstrapAdminEmail(email)) {
+      role = 'admin';
+    }
     const displayName =
       (typeof decoded.name === 'string' && decoded.name.trim()) ||
       (email ? email.split('@')[0] : '') ||
@@ -132,7 +154,7 @@ export function createFirebaseAuthMiddleware(options: CreateFirebaseAuthOptions)
       uid: decoded.uid,
       email,
       role,
-      emailVerified: Boolean(decoded.email_verified),
+      emailVerified,
       displayName,
       photoURL,
     };

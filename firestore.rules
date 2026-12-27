@@ -31,9 +31,17 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerified() && (
+      return isSignedIn() && (
         exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
-        request.auth.token.email == 'shisirtharu16@gmail.com'
+        (
+          exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role is string &&
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role.trim().lower() == 'admin'
+        ) ||
+        (
+          request.auth.token.email is string &&
+          request.auth.token.email.trim().lower() == 'shisirtharu81@gmail.com'
+        )
       );
     }
 

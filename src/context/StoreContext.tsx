@@ -9,8 +9,10 @@ import {
 } from 'firebase/auth';
 import {
   apiFetch as firebaseApiFetch,
+  fetchPublicStoreFromFirestore,
   firebaseAuth,
   formatApiError,
+  formatFirebaseAuthError,
   getCurrentIdToken,
   googleProvider,
   mapFirebaseUser,
@@ -325,6 +327,7 @@ function loadInitialCart(): CartItem[] {
 }
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
+  const adminLoginInFlightRef = useRef(false);
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
@@ -483,7 +486,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         role?: string;
         isAdmin?: boolean;
       };
-      const verifiedAdmin = Boolean(data.isAdmin || data.role === 'admin');
+      const verifiedAdmin = Boolean(
+        data.isAdmin || String(data.role || '').trim().toLowerCase() === 'admin'
+      );
       setHasServerAdminRole(verifiedAdmin);
       return {
         configured: true,
@@ -509,16 +514,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const hydratePublicOverrides = useCallback(async () => {
     setStoreLoading(true);
     try {
-      const res = await fetch('/api/store/public');
-      if (!res.ok) {
-        const errMsg = await formatApiError(
-          res,
-          `Failed to load store data (HTTP ${res.status}).`
-        );
-        setStoreError(errMsg);
-        return;
-      }
-      const data = (await res.json()) as {
+      let data: {
         siteConfig?: SiteConfig | null;
         websitePublished?: Partial<WebsiteEditorConfig> | null;
         categories?: CategoryItem[] | null;
@@ -532,6 +528,41 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         storeSettings?: StoreRuntimeSettings | null;
         recentPurchases?: RecentPurchasePublicItem[] | null;
       };
+
+      const res = await fetch('/api/store/public');
+      if (!res.ok) {
+        const errMsg = await formatApiError(
+          res,
+          `Failed to load store data (HTTP ${res.status}).`
+        );
+        console.warn('[StoreContext] /api/store/public failed:', errMsg);
+
+        if (res.status === 403 || res.status === 503) {
+          try {
+            const direct = await fetchPublicStoreFromFirestore();
+            data = direct as unknown as typeof data;
+          } catch (clientErr) {
+            console.error(
+              '[StoreContext] Direct Firestore public read also failed:',
+              clientErr
+            );
+            setStoreError(
+              'Store data is temporarily unavailable. Please try again shortly.'
+            );
+            return;
+          }
+        } else {
+          setStoreError(
+            res.status >= 500 || res.status === 404
+              ? 'Store data is temporarily unavailable. Please try again shortly.'
+              : 'Unable to load the latest store data right now. Please try again.'
+          );
+          return;
+        }
+      } else {
+        data = (await res.json()) as typeof data;
+      }
+
       setStoreError(null);
       if (data.siteConfig) setSiteConfig({ ...DEFAULT_SITE_CONFIG, ...data.siteConfig });
       if (data.websitePublished) {
@@ -668,7 +699,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
     try {
       const res = await adminFetch('/api/admin/overview');
-      if (!res.ok) return;
+      if (!res.ok) {
+        const errMsg = await formatApiError(
+          res,
+          `Failed to load admin overview (HTTP ${res.status}).`
+        );
+        console.error('[StoreContext] /api/admin/overview failed:', errMsg);
+        setStoreError(errMsg);
+        return;
+      }
       const data = (await res.json()) as {
         orders?: OrderItem[];
         users?: UserProfile[];
@@ -686,6 +725,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         storeSettings?: StoreRuntimeSettings;
         integrationStatus?: ServerIntegrationStatus;
       };
+      setStoreError(null);
       if (Array.isArray(data.orders)) setServerOrders(data.orders);
       if (Array.isArray(data.users)) setServerUsers(data.users);
       if (Array.isArray(data.supportTickets)) setServerTickets(data.supportTickets);
@@ -707,8 +747,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       } else if (data.websitePublished) {
         setWebsiteDraft(sanitizeWebsiteConfig(data.websitePublished));
       }
-    } catch {
-      // ignore network error
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to load latest admin overview from Firestore.';
+      console.error('[StoreContext] /api/admin/overview error:', err);
+      setStoreError(msg);
     }
   }, [isAdmin, user, adminFetch]);
 
@@ -737,6 +782,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     void hydratePlayerState();
   }, [hydratePlayerState]);
 
+  // Proactively refresh Firebase ID token every 45 minutes (before the 1-hour expiry)
+  useEffect(() => {
+    if (!user) return;
+    const interval = window.setInterval(() => {
+      void getCurrentIdToken(true);
+    }, 45 * 60 * 1000);
+    return () => window.clearInterval(interval);
+  }, [user]);
+
   // Firebase Auth session management & server-side Firestore role verification
   useEffect(() => {
     const auth = firebaseAuth;
@@ -754,6 +808,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (cancelled) return;
+      if (adminLoginInFlightRef.current) {
+        return;
+      }
       const nextUser = mapFirebaseUser(fbUser);
       setAdminRoleChecked(false);
       setUser(nextUser);
@@ -794,7 +851,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             photoURL?: string;
             profile?: UserProfile | null;
           };
-          isVerifiedAdmin = Boolean(meData.isAdmin || meData.role === 'admin');
+          isVerifiedAdmin = Boolean(
+            meData.isAdmin || String(meData.role || '').trim().toLowerCase() === 'admin'
+          );
           setHasServerAdminRole(isVerifiedAdmin);
           if (meData.profile) {
             setUserProfile(meData.profile);
@@ -818,7 +877,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           );
           console.warn('Firebase session role check error:', errMsg);
           setHasServerAdminRole(false);
-          setStoreError((prev) => prev || errMsg);
+          setStoreError(
+            (prev) =>
+              prev || 'Unable to verify your account right now. Please try again shortly.'
+          );
         }
 
         if (nextUser.email) {
@@ -916,7 +978,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         'Firebase authentication is not configured. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID.'
       );
     }
-    await signInWithPopup(auth, googleProvider);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      throw new Error(formatFirebaseAuthError(err, 'Google authentication failed.'));
+    }
   }, []);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
@@ -926,7 +992,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         'Firebase authentication is not configured. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID.'
       );
     }
-    await signInWithEmailAndPassword(auth, email.trim(), password);
+    try {
+      await signInWithEmailAndPassword(auth, email.trim(), password);
+    } catch (err) {
+      throw new Error(formatFirebaseAuthError(err, 'Email sign-in failed.'));
+    }
   }, []);
 
   const registerWithEmail = useCallback(
@@ -941,13 +1011,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           'Firebase authentication is not configured. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID.'
         );
       }
-      const credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
-      if (displayName?.trim()) {
-        await updateProfile(credential.user, { displayName: displayName.trim() }).catch(
-          () => undefined
-        );
+      try {
+        const credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
+        if (displayName?.trim()) {
+          await updateProfile(credential.user, { displayName: displayName.trim() }).catch(
+            () => undefined
+          );
+        }
+        return { needsEmailConfirmation: false };
+      } catch (err) {
+        throw new Error(formatFirebaseAuthError(err, 'Account registration failed.'));
       }
-      return { needsEmailConfirmation: false };
     },
     []
   );
@@ -987,6 +1061,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: 'Enter both your admin email and password.' };
       }
 
+      adminLoginInFlightRef.current = true;
       try {
         const cred = await signInWithEmailAndPassword(auth, email, params.password);
         const idToken = await cred.user.getIdToken(true);
@@ -1002,15 +1077,31 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             `Failed to verify admin role (HTTP ${meRes.status}).`
           );
           await signOut(auth).catch(() => undefined);
+          setUser(null);
+          setUserProfile(null);
           setHasServerAdminRole(false);
+          setAdminRoleChecked(true);
+          setAdminAuthChecked(true);
           return { ok: false, error: errMsg };
         }
 
-        const data = (await meRes.json()) as { isAdmin?: boolean; role?: string };
-        const verifiedAdmin = Boolean(data.isAdmin || data.role === 'admin');
+        const data = (await meRes.json()) as {
+          isAdmin?: boolean;
+          role?: string;
+          displayName?: string;
+          photoURL?: string;
+          profile?: UserProfile | null;
+        };
+        const verifiedAdmin = Boolean(
+          data.isAdmin || String(data.role || '').trim().toLowerCase() === 'admin'
+        );
         if (!verifiedAdmin) {
           await signOut(auth).catch(() => undefined);
+          setUser(null);
+          setUserProfile(null);
           setHasServerAdminRole(false);
+          setAdminRoleChecked(true);
+          setAdminAuthChecked(true);
           return {
             ok: false,
             error:
@@ -1018,20 +1109,35 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           };
         }
 
+        const nextUser = mapFirebaseUser(cred.user);
+        setUser(nextUser);
+        if (data.profile) {
+          setUserProfile(data.profile);
+        } else if (nextUser) {
+          const now = new Date().toISOString();
+          setUserProfile({
+            uid: nextUser.uid,
+            email: nextUser.email || '',
+            displayName: data.displayName || nextUser.displayName,
+            photoURL: data.photoURL || nextUser.photoURL,
+            role: 'admin',
+            status: 'Active',
+            createdAt: now,
+            updatedAt: now,
+          });
+        }
         setHasServerAdminRole(true);
         setAdminRoleChecked(true);
         setAdminAuthChecked(true);
+        setAuthReady(true);
         return { ok: true };
       } catch (err) {
-        const code =
-          err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
-            ? (err as { code: string }).code
-            : '';
-        const msg = err instanceof Error ? err.message : 'Admin login failed.';
         return {
           ok: false,
-          error: code ? `[${code}] ${msg}` : msg,
+          error: formatFirebaseAuthError(err, 'Admin login failed.'),
         };
+      } finally {
+        adminLoginInFlightRef.current = false;
       }
     },
     []
@@ -1485,15 +1591,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         body: JSON.stringify(clean),
       });
       if (!res.ok) {
-        let errMsg = 'Failed to save product.';
-        try {
-          const errData = (await res.json()) as { error?: string };
-          if (errData.error) errMsg = errData.error;
-        } catch {
-          // ignore non-JSON error body
-        }
+        const errMsg = await formatApiError(res, 'Failed to save product.');
         if (previousProducts) setProducts(previousProducts);
         throw new Error(errMsg);
+      }
+      const data = (await res.json().catch(() => ({}))) as { item?: ProductItem };
+      if (data.item) {
+        const verified = data.item;
+        setProducts((prev) =>
+          prev
+            .map((p) => (p.id === id ? verified : p))
+            .sort((a, b) => a.featuredOrder - b.featuredOrder)
+        );
       }
       void refreshActivityLogs();
     },
@@ -1622,20 +1731,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const saveSiteConfig = useCallback(
     async (config: SiteConfig) => {
+      const previous = siteConfig;
       setSiteConfig(config);
       const res = await adminFetch('/api/admin/site-config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(config),
       });
-      if (!res.ok) throw new Error('Failed to save server configuration.');
+      if (!res.ok) {
+        setSiteConfig(previous);
+        throw new Error(await formatApiError(res, 'Failed to save server configuration.'));
+      }
+      const data = (await res.json().catch(() => ({}))) as { siteConfig?: SiteConfig };
+      if (data.siteConfig) {
+        setSiteConfig({ ...previous, ...data.siteConfig });
+      }
       void refreshActivityLogs();
     },
-    [adminFetch, refreshActivityLogs]
+    [adminFetch, refreshActivityLogs, siteConfig]
   );
 
   const saveWebsiteDraft = useCallback(
     async (draft: WebsiteEditorConfig): Promise<WebsiteEditorConfig> => {
+      const previous = websiteDraft;
       const clean = sanitizeWebsiteConfig(draft);
       setWebsiteDraft(clean);
       const res = await adminFetch('/api/admin/website/draft', {
@@ -1643,15 +1761,26 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(clean),
       });
-      if (!res.ok) throw new Error('Failed to save website draft.');
+      if (!res.ok) {
+        setWebsiteDraft(previous);
+        throw new Error(await formatApiError(res, 'Failed to save website draft.'));
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        draft?: Partial<WebsiteEditorConfig>;
+      };
+      const verified = data.draft ? sanitizeWebsiteConfig(data.draft) : clean;
+      setWebsiteDraft(verified);
       void refreshActivityLogs();
-      return clean;
+      return verified;
     },
-    [adminFetch, refreshActivityLogs]
+    [adminFetch, refreshActivityLogs, websiteDraft]
   );
 
   const publishWebsiteDraft = useCallback(
     async (draft?: WebsiteEditorConfig): Promise<WebsiteEditorConfig> => {
+      const previousPublished = publishedWebsite;
+      const previousDraft = websiteDraft;
+      const previousSiteConfig = siteConfig;
       const clean = sanitizeWebsiteConfig(draft || websiteDraft);
       setPublishedWebsite(clean);
       setWebsiteDraft(clean);
@@ -1671,31 +1800,46 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(clean),
       });
-      if (!res.ok) throw new Error('Failed to publish website changes.');
-      const data = (await res.json()) as { versions?: WebsiteVersionSnapshot[] };
+      if (!res.ok) {
+        setPublishedWebsite(previousPublished);
+        setWebsiteDraft(previousDraft);
+        setSiteConfig(previousSiteConfig);
+        throw new Error(await formatApiError(res, 'Failed to publish website changes.'));
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        published?: Partial<WebsiteEditorConfig>;
+        siteConfig?: SiteConfig;
+        versions?: WebsiteVersionSnapshot[];
+      };
+      const verified = data.published ? sanitizeWebsiteConfig(data.published) : clean;
+      setPublishedWebsite(verified);
+      setWebsiteDraft(verified);
+      if (data.siteConfig) {
+        setSiteConfig({ ...previousSiteConfig, ...data.siteConfig });
+      }
       if (Array.isArray(data.versions)) setWebsiteVersions(data.versions);
       void refreshActivityLogs();
-      return clean;
+      return verified;
     },
-    [websiteDraft, adminFetch, refreshActivityLogs]
+    [publishedWebsite, websiteDraft, siteConfig, adminFetch, refreshActivityLogs]
   );
 
   const discardWebsiteDraft = useCallback(async (): Promise<WebsiteEditorConfig> => {
-    const reverted = sanitizeWebsiteConfig(publishedWebsite);
-    setWebsiteDraft(reverted);
+    const previousDraft = websiteDraft;
     const res = await adminFetch('/api/admin/website/discard', { method: 'POST' });
-    if (res.ok) {
-      const data = (await res.json()) as { draft?: Partial<WebsiteEditorConfig> | null };
-      if (data.draft) {
-        const synced = sanitizeWebsiteConfig(data.draft);
-        setWebsiteDraft(synced);
-        void refreshActivityLogs();
-        return synced;
-      }
+    if (!res.ok) {
+      setWebsiteDraft(previousDraft);
+      throw new Error(await formatApiError(res, 'Failed to discard website draft.'));
     }
+    const data = (await res.json().catch(() => ({}))) as {
+      draft?: Partial<WebsiteEditorConfig> | null;
+      published?: Partial<WebsiteEditorConfig> | null;
+    };
+    const synced = sanitizeWebsiteConfig(data.draft || data.published || publishedWebsite);
+    setWebsiteDraft(synced);
     void refreshActivityLogs();
-    return reverted;
-  }, [publishedWebsite, adminFetch, refreshActivityLogs]);
+    return synced;
+  }, [publishedWebsite, websiteDraft, adminFetch, refreshActivityLogs]);
 
   const restoreWebsiteVersion = useCallback(
     async (versionId: string): Promise<WebsiteEditorConfig | null> => {
@@ -2009,19 +2153,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const saveStoreSettings = useCallback(
     async (settings: StoreRuntimeSettings) => {
+      const previous = storeSettings;
       setStoreSettings(settings);
       const res = await adminFetch('/api/admin/store-settings', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(settings),
       });
-      if (!res.ok) throw new Error('Failed to save store runtime settings.');
-      const data = (await res.json()) as { storeSettings?: StoreRuntimeSettings };
+      if (!res.ok) {
+        setStoreSettings(previous);
+        throw new Error(await formatApiError(res, 'Failed to save store runtime settings.'));
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        storeSettings?: StoreRuntimeSettings;
+      };
       if (data.storeSettings) setStoreSettings(data.storeSettings);
       void refreshActivityLogs();
       void refreshServerStatus();
     },
-    [adminFetch, refreshActivityLogs, refreshServerStatus]
+    [adminFetch, refreshActivityLogs, refreshServerStatus, storeSettings]
   );
 
   const rotatePluginKey = useCallback(async (): Promise<string> => {

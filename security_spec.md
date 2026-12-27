@@ -21,6 +21,6 @@
 7. **Privilege Escalation on Profile Update**: Update `/users/attacker_uid` changing `role` from `'user'` to `'admin'` or changing `status` from `'Suspended'` to `'Active'`.
 8. **PII Leak via Blanket User List**: Signed-in non-admin user runs `list` on `/users`.
 9. **Draft Website Config Leak**: Non-admin user reads `/websiteConfig/draft` or lists `/coupons`.
-10. **Unverified Email Spoofing**: Request where `request.auth.token.email == 'shisirtharu16@gmail.com'` but `email_verified == false` attempting a product write.
+10. **Unverified Email Spoofing**: Request where `request.auth.token.email == 'shisirtharu81@gmail.com'` but `email_verified == false` attempting a product write.
 11. **Refund Hijacking**: User creates `/refundRequests/ref_1` referencing an `orderId` owned by another user.
 12. **Support Ticket Reply Injection**: Ticket owner updates `/supportTickets/t_1` modifying `adminReply` or `status: 'Resolved'`.

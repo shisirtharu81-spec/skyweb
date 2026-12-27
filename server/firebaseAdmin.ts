@@ -23,9 +23,10 @@ export interface FirebaseAdminConfig {
   saEmail?: string;
   envProject?: string;
   envDb?: string;
+  serviceAccountWarning?: string;
 }
 
-function readFallbackProjectIdFromFile(): string {
+function readFallbackConfigFromFile(): { projectId: string; firestoreDatabaseId: string } {
   const candidates = [
     path.resolve(__dirname, '..', 'firebase-applet-config.json'),
     path.resolve(process.cwd(), 'firebase-applet-config.json'),
@@ -33,22 +34,31 @@ function readFallbackProjectIdFromFile(): string {
   for (const candidate of candidates) {
     if (!fs.existsSync(candidate)) continue;
     try {
-      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as { projectId?: unknown };
+      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as {
+        projectId?: unknown;
+        firestoreDatabaseId?: unknown;
+      };
       const pid = String(parsed.projectId || '').trim();
+      const dbId = String(parsed.firestoreDatabaseId || '').trim();
       if (pid && pid !== 'remixed-project-id') {
-        return pid;
+        return {
+          projectId: pid,
+          firestoreDatabaseId:
+            dbId && dbId !== '(default)' && dbId !== 'remixed-firestore-database-id' ? dbId : '',
+        };
       }
     } catch (err) {
       console.error(`[FirebaseAdmin] Failed to parse ${candidate}:`, err);
     }
   }
-  return '';
+  return { projectId: '', firestoreDatabaseId: '' };
 }
 
 function parseServiceAccountFromEnv(): {
   serviceAccount?: ServiceAccount;
   saProject?: string;
   saEmail?: string;
+  serviceAccountWarning?: string;
 } {
   const raw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
   if (!raw) {
@@ -58,18 +68,35 @@ function parseServiceAccountFromEnv(): {
   let parsed: Record<string, unknown>;
   try {
     parsed = JSON.parse(raw) as Record<string, unknown>;
-  } catch (err) {
-    throw new Error(
-      `Invalid FIREBASE_SERVICE_ACCOUNT_JSON: ${err instanceof Error ? err.message : String(err)}`
-    );
+  } catch {
+    const looksLikeFilename = !raw.startsWith('{') && /\.(json)$/i.test(raw) || raw.startsWith('firebase-');
+    const warning = looksLikeFilename
+      ? 'FIREBASE_SERVICE_ACCOUNT_JSON looks like a filename instead of JSON contents. Falling back to Application Default Credentials (remove the variable or paste the full JSON object).'
+      : 'FIREBASE_SERVICE_ACCOUNT_JSON is not valid JSON. Falling back to Application Default Credentials (remove the variable or provide a valid service account JSON object).';
+    console.warn(`[FirebaseAdmin] ${warning}`);
+    return { serviceAccountWarning: warning };
   }
 
-  if (typeof parsed.private_key === 'string') {
-    parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const warning =
+      'FIREBASE_SERVICE_ACCOUNT_JSON must be a JSON object. Falling back to Application Default Credentials.';
+    console.warn(`[FirebaseAdmin] ${warning}`);
+    return { serviceAccountWarning: warning };
   }
 
   const saProject = typeof parsed.project_id === 'string' ? parsed.project_id.trim() : undefined;
   const saEmail = typeof parsed.client_email === 'string' ? parsed.client_email.trim() : undefined;
+  const rawPrivateKey =
+    typeof parsed.private_key === 'string' ? parsed.private_key.replace(/\\n/g, '\n').trim() : '';
+
+  if (!saProject || !saEmail || !rawPrivateKey.includes('PRIVATE KEY')) {
+    const warning =
+      'FIREBASE_SERVICE_ACCOUNT_JSON is missing required service account fields (project_id, client_email, private_key). Falling back to Application Default Credentials.';
+    console.warn(`[FirebaseAdmin] ${warning}`);
+    return { serviceAccountWarning: warning };
+  }
+
+  parsed.private_key = rawPrivateKey;
 
   return {
     serviceAccount: parsed as unknown as ServiceAccount,
@@ -81,10 +108,10 @@ function parseServiceAccountFromEnv(): {
 function loadFirebaseAdminConfig(): FirebaseAdminConfig {
   const envProject = (process.env.FIREBASE_PROJECT_ID || process.env.GOOGLE_CLOUD_PROJECT || '').trim();
   const envDb = (process.env.FIREBASE_DATABASE_ID || '').trim();
-  const { serviceAccount, saProject, saEmail } = parseServiceAccountFromEnv();
+  const { serviceAccount, saProject, saEmail, serviceAccountWarning } = parseServiceAccountFromEnv();
 
-  const fileProjectId = envProject || saProject ? '' : readFallbackProjectIdFromFile();
-  const projectId = envProject || saProject || fileProjectId;
+  const fileConfig = readFallbackConfigFromFile();
+  const projectId = envProject || saProject || fileConfig.projectId;
 
   if (!projectId || projectId === 'remixed-project-id') {
     throw new Error(
@@ -92,8 +119,19 @@ function loadFirebaseAdminConfig(): FirebaseAdminConfig {
     );
   }
 
+  const rawDbId = envDb || (projectId === fileConfig.projectId ? fileConfig.firestoreDatabaseId : '');
+  const normalizedRawDbId = rawDbId.toLowerCase() === 'default' ? '(default)' : rawDbId;
+  if (rawDbId && rawDbId.toLowerCase() === 'default') {
+    console.warn(
+      '[FirebaseAdmin] FIREBASE_DATABASE_ID="default" is missing parentheses; treating it as "(default)".'
+    );
+  }
   const firestoreDatabaseId =
-    envDb && envDb !== '(default)' && envDb !== 'remixed-firestore-database-id' ? envDb : undefined;
+    normalizedRawDbId &&
+    normalizedRawDbId !== '(default)' &&
+    normalizedRawDbId !== 'remixed-firestore-database-id'
+      ? normalizedRawDbId
+      : undefined;
 
   return {
     projectId,
@@ -103,6 +141,7 @@ function loadFirebaseAdminConfig(): FirebaseAdminConfig {
     saEmail,
     envProject,
     envDb,
+    serviceAccountWarning,
   };
 }
 
@@ -145,10 +184,21 @@ export function getFirebaseAdminApp(): App {
     return cachedApp;
   }
 
+  let credentialOpt: ReturnType<typeof cert> | undefined;
+  if (config.serviceAccount) {
+    try {
+      credentialOpt = cert(config.serviceAccount);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      config.serviceAccountWarning = `Failed to load FIREBASE_SERVICE_ACCOUNT_JSON credentials (${msg}). Falling back to Application Default Credentials.`;
+      console.warn(`[FirebaseAdmin] ${config.serviceAccountWarning}`);
+    }
+  }
+
   cachedApp = initializeApp(
-    config.serviceAccount
+    credentialOpt
       ? {
-          credential: cert(config.serviceAccount),
+          credential: credentialOpt,
           projectId: config.projectId,
         }
       : {

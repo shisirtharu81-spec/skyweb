@@ -15,7 +15,8 @@ import {
 import { useStore } from '../context/StoreContext';
 import { useToast } from '../components/ToastProvider';
 import { MinecraftLinkCard } from '../components/MinecraftLinkCard';
-import type { OrderStatus } from '../types/store';
+import { PlayerAvatar3D } from '../components/PlayerAvatar3D';
+import type { LinkedAccountItem, OrderStatus } from '../types/store';
 import { formatInrPrice, validateMinecraftUsername } from '../utils/storeLogic';
 
 const STATUS_STYLE: Record<OrderStatus, string> = {
@@ -43,11 +44,25 @@ export function DashboardPage() {
   const [ign, setIgn] = useState(userProfile?.minecraftUsername || '');
   const [savedMsg, setSavedMsg] = useState('');
   const [errMsg, setErrMsg] = useState('');
+  const [linkedAccount, setLinkedAccount] = useState<LinkedAccountItem | null>(null);
 
   const purchasedOrders = useMemo(
     () => orders.filter((o) => o.status === 'Approved' || o.status === 'Delivered'),
     [orders]
   );
+
+  const scrollToLinkCard = () => {
+    const el = document.getElementById('minecraft-link-card');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
+  const activeIgn = (
+    linkedAccount?.minecraft_username ||
+    userProfile?.minecraftUsername ||
+    ''
+  ).trim();
 
   if (!user) {
     return (
@@ -118,9 +133,7 @@ export function DashboardPage() {
             </h1>
             <p className="text-xs text-slate-400">
               {user.email}
-              {userProfile?.minecraftUsername
-                ? ` · IGN: ${userProfile.minecraftUsername}`
-                : ''}
+              {activeIgn ? ` · IGN: ${activeIgn}` : ''}
             </p>
           </div>
         </div>
@@ -145,86 +158,100 @@ export function DashboardPage() {
         </div>
       </div>
 
-      {/* KPI & Settings Row */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-        <section className="volex-panel rounded-2xl p-5 space-y-4">
-          <h2 className="font-display text-base font-bold text-white">
-            Profile Settings &amp; Linked IGN
-          </h2>
-          <form onSubmit={handleSaveIgn} className="space-y-3">
-            <input
-              type="text"
-              value={ign}
-              onChange={(e) => setIgn(e.target.value)}
-              placeholder={userProfile?.minecraftUsername || 'Enter Java Minecraft username'}
-              aria-label="Linked Minecraft username"
-              className="w-full px-3.5 py-2.5 rounded-xl bg-[#070918] border border-violet-500/30 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-400"
-            />
-            {savedMsg && <p className="text-xs text-emerald-300">{savedMsg}</p>}
-            {errMsg && <p className="text-xs text-rose-300">{errMsg}</p>}
-            <div className="flex items-center gap-2">
-              <button
-                type="submit"
-                className="volex-glow-btn flex-1 py-2 rounded-xl text-xs font-semibold text-white cursor-pointer"
-              >
-                Save Username
-              </button>
-              <button
-                type="button"
-                onClick={() => void logout()}
-                className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-rose-500/20 border border-white/10 text-xs font-semibold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Sign Out</span>
-              </button>
-            </div>
-          </form>
-        </section>
+      {/* Prominent 3D Avatar + Settings & KPI Grid */}
+      <div className="grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-5 items-start">
+        <PlayerAvatar3D
+          variant="card"
+          username={activeIgn || null}
+          uuid={linkedAccount?.minecraft_uuid || null}
+          verified={Boolean(linkedAccount)}
+          onLinkClick={scrollToLinkCard}
+        />
 
-        <section className="volex-panel rounded-2xl p-5 space-y-2">
-          <div className="flex items-center gap-2 text-xs font-semibold text-cyan-300">
-            <Clock className="w-4 h-4" aria-hidden="true" />
-            <span>Order Summary</span>
-          </div>
-          <div className="font-display text-3xl font-extrabold text-white font-mono-nums">
-            {orders.length}
-          </div>
-          <p className="text-xs text-slate-400">
-            {orders.filter((o) => o.status === 'Delivered').length} delivered ·{' '}
-            {
-              orders.filter(
-                (o) =>
-                  o.status === 'AWAITING_VERIFICATION' ||
-                  o.status === 'Pending' ||
-                  o.status === 'Under Review'
-              ).length
-            }{' '}
-            awaiting review
-          </p>
-          <Link to="/orders" className="inline-block pt-2 text-xs font-semibold text-violet-300 hover:text-white">
-            Inspect order history →
-          </Link>
-        </section>
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <section className="volex-panel rounded-2xl p-5 space-y-4 md:col-span-2">
+              <h2 className="font-display text-base font-bold text-white">
+                Profile Settings &amp; Linked IGN
+              </h2>
+              <form onSubmit={handleSaveIgn} className="space-y-3">
+                <input
+                  type="text"
+                  value={ign}
+                  onChange={(e) => setIgn(e.target.value)}
+                  placeholder={activeIgn || 'Enter Java Minecraft username'}
+                  aria-label="Linked Minecraft username"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#070918] border border-violet-500/30 text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-violet-400"
+                />
+                {savedMsg && <p className="text-xs text-emerald-300">{savedMsg}</p>}
+                {errMsg && <p className="text-xs text-rose-300">{errMsg}</p>}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="submit"
+                    className="volex-glow-btn flex-1 py-2 rounded-xl text-xs font-semibold text-white cursor-pointer"
+                  >
+                    Save Username
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void logout()}
+                    className="px-3.5 py-2 rounded-xl bg-white/5 hover:bg-rose-500/20 border border-white/10 text-xs font-semibold text-rose-300 inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>Sign Out</span>
+                  </button>
+                </div>
+              </form>
+            </section>
 
-        <section className="volex-panel rounded-2xl p-5 space-y-2">
-          <div className="flex items-center gap-2 text-xs font-semibold text-violet-300">
-            <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-            <span>Support Tickets</span>
+            <section className="volex-panel rounded-2xl p-5 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-cyan-300">
+                <Clock className="w-4 h-4" aria-hidden="true" />
+                <span>Order Summary</span>
+              </div>
+              <div className="font-display text-3xl font-extrabold text-white font-mono-nums">
+                {orders.length}
+              </div>
+              <p className="text-xs text-slate-400">
+                {orders.filter((o) => o.status === 'Delivered').length} delivered ·{' '}
+                {
+                  orders.filter(
+                    (o) =>
+                      o.status === 'AWAITING_VERIFICATION' ||
+                      o.status === 'Pending' ||
+                      o.status === 'Under Review'
+                  ).length
+                }{' '}
+                awaiting review
+              </p>
+              <Link to="/orders" className="inline-block pt-2 text-xs font-semibold text-violet-300 hover:text-white">
+                Inspect order history →
+              </Link>
+            </section>
+
+            <section className="volex-panel rounded-2xl p-5 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-violet-300">
+                <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                <span>Support Tickets</span>
+              </div>
+              <div className="font-display text-3xl font-extrabold text-white font-mono-nums">
+                {supportTickets.length}
+              </div>
+              <p className="text-xs text-slate-400">
+                {supportTickets.filter((t) => t.status === 'Open').length} open tickets
+              </p>
+              <Link to="/support" className="inline-block pt-2 text-xs font-semibold text-violet-300 hover:text-white">
+                Open Support →
+              </Link>
+            </section>
           </div>
-          <div className="font-display text-3xl font-extrabold text-white font-mono-nums">
-            {supportTickets.length}
+
+          {/* Minecraft In-Game Account Linking */}
+          <div id="minecraft-link-card">
+            <MinecraftLinkCard onAccountChange={setLinkedAccount} />
           </div>
-          <p className="text-xs text-slate-400">
-            {supportTickets.filter((t) => t.status === 'Open').length} open tickets
-          </p>
-          <Link to="/support" className="inline-block pt-2 text-xs font-semibold text-violet-300 hover:text-white">
-            Open Support →
-          </Link>
-        </section>
+        </div>
       </div>
-
-      {/* Minecraft In-Game Account Linking */}
-      <MinecraftLinkCard />
 
       {/* Purchased Products Showcase */}
       <section className="volex-panel rounded-2xl p-5 space-y-4">

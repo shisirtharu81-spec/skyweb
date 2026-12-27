@@ -8,6 +8,7 @@ import {
   claimQueuedDeliveries,
   createSecretsManager,
   enqueueDeliveriesForOrder,
+  getOptionalIntegrationEnvStatus,
   maskSecret,
   verifyTimingSafeKey,
 } from './deliveryEngine.ts';
@@ -127,5 +128,32 @@ describe('deliveryEngine', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('reports optional integration env status accurately without exposing secrets', () => {
+    const empty = getOptionalIntegrationEnvStatus({});
+    assert.equal(empty.anyConfigured, false);
+    assert.equal(empty.esewaConfigured, false);
+    assert.equal(empty.esewaModeValid, true);
+    assert.equal(empty.pluginKeyConfigured, false);
+    assert.equal(empty.pairingCodeConfigured, false);
+    assert.ok(empty.missingVars.includes('ESEWA_MERCHANT_CODE'));
+    assert.ok(empty.missingVars.includes('ESEWA_SECRET_KEY'));
+    assert.ok(empty.missingVars.includes('MINECRAFT_PLUGIN_API_KEY'));
+    assert.ok(empty.missingVars.includes('PAIRING_CODE'));
+
+    const badMode = getOptionalIntegrationEnvStatus({
+      ESEWA_MERCHANT_CODE: 'EPAYTEST',
+      ESEWA_SECRET_KEY: 'secret',
+      ESEWA_MODE: 'invalid',
+      MINECRAFT_PLUGIN_API_KEY: 'key',
+      PAIRING_CODE: 'pair',
+      PLUGIN_CORS_ORIGINS: 'https://volex.example',
+    });
+    assert.equal(badMode.esewaModeValid, false);
+    assert.equal(badMode.esewaConfigured, false);
+    assert.equal(badMode.pluginKeyConfigured, true);
+    assert.equal(badMode.pairingCodeConfigured, true);
+    assert.equal(badMode.anyConfigured, true);
   });
 });

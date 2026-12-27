@@ -66,6 +66,59 @@ export function getEsewaEndpoints(mode: EsewaMode): EsewaEndpoints {
   return mode === 'production' ? ESEWA_ENDPOINTS.production : ESEWA_ENDPOINTS.sandbox;
 }
 
+export interface EsewaEnvValidation {
+  configured: boolean;
+  mode: EsewaMode;
+  modeValid: boolean;
+  missingVars: string[];
+  warnings: string[];
+  error: string | null;
+}
+
+/**
+ * Validates eSewa environment variables strictly without inventing merchant codes or secret keys.
+ */
+export function validateEsewaEnv(env: NodeJS.ProcessEnv = process.env): EsewaEnvValidation {
+  const merchantCode = (env.ESEWA_MERCHANT_CODE || '').trim();
+  const secretKey = (env.ESEWA_SECRET_KEY || '').trim();
+  const rawMode = (env.ESEWA_MODE || '').trim().toLowerCase();
+
+  const missingVars: string[] = [];
+  const warnings: string[] = [];
+
+  if (!merchantCode) missingVars.push('ESEWA_MERCHANT_CODE');
+  if (!secretKey) missingVars.push('ESEWA_SECRET_KEY');
+
+  const modeValid = rawMode === '' || rawMode === 'sandbox' || rawMode === 'production';
+  const mode: EsewaMode = rawMode === 'production' ? 'production' : 'sandbox';
+
+  if (rawMode === '') {
+    warnings.push('ESEWA_MODE is unset; defaulting to sandbox mode.');
+  } else if (!modeValid) {
+    warnings.push(
+      `Invalid ESEWA_MODE "${rawMode}". Expected "sandbox" or "production".`
+    );
+  }
+
+  let error: string | null = null;
+  if (!modeValid) {
+    error = `Invalid ESEWA_MODE "${rawMode}". Set ESEWA_MODE to "sandbox" or "production".`;
+  } else if (missingVars.length > 0 && missingVars.length < 2) {
+    error = `Incomplete eSewa configuration. Missing: ${missingVars.join(', ')}.`;
+  } else if (missingVars.length === 2) {
+    error = 'eSewa gateway credentials are not configured (ESEWA_MERCHANT_CODE, ESEWA_SECRET_KEY).';
+  }
+
+  return {
+    configured: Boolean(merchantCode && secretKey && modeValid),
+    mode,
+    modeValid,
+    missingVars,
+    warnings,
+    error,
+  };
+}
+
 /**
  * Formats an NPR amount safely to a canonical decimal string matching eSewa v2 expectations.
  * Whole rupee amounts are formatted without trailing decimals ("500"), fractional amounts with 2 decimals ("500.50").

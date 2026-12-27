@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { createSecretsManager } from './deliveryEngine.ts';
 import {
+  AUTH_CODE_CLOCK_SKEW_MS,
   AUTH_CODE_TTL_MS,
   STOREBRIDGE_ONLINE_WINDOW_MS,
   approveStoreBridgeOrder,
@@ -18,7 +19,9 @@ import {
   markStoreBridgeOrderClaimed,
   markStoreBridgeOrderFailed,
   markStoreBridgeOrderPaid,
+  normalizeAuthCode,
   normalizeStoreBridgeCommandList,
+  parseFirestoreTimestampMs,
   rejectStoreBridgeOrder,
   verifyAuthCodeAndLink,
 } from './storeBridge.ts';
@@ -34,7 +37,8 @@ test('isStoreBridgeOnline honors the 30-second ping window', () => {
   assert.equal(isStoreBridgeOnline(new Date(now + 1_000).toISOString(), now), false);
 });
 
-test('generateLinkCode and issueAuthCode create 6-char uppercase codes with 10m TTL and invalidate prior active codes', () => {
+test('generateLinkCode and issueAuthCode create 6-char uppercase codes with 15m TTL and mark prior pending codes superseded', () => {
+  assert.equal(AUTH_CODE_TTL_MS, 15 * 60 * 1000);
   const code = generateLinkCode();
   assert.match(code, /^[A-Z0-9]{6}$/);
 
@@ -42,15 +46,30 @@ test('generateLinkCode and issueAuthCode create 6-char uppercase codes with 10m 
   const first = issueAuthCode({ authCodes: [], userId: 'user_1', minecraftUsername: 'Steve_99', nowMs: t0 });
   assert.match(first.record.code, /^[A-Z0-9]{6}$/);
   assert.equal(first.record.used, false);
+  assert.equal(first.record.status, 'pending');
   assert.equal(new Date(first.record.expires_at).getTime() - t0, AUTH_CODE_TTL_MS);
 
   const second = issueAuthCode({ authCodes: first.authCodes, userId: 'user_1', nowMs: t0 + 5_000 });
   assert.equal(second.record.used, false);
+  assert.equal(second.record.status, 'pending');
   const oldRecord = second.authCodes.find((c) => c.code === first.record.code);
   assert.equal(oldRecord?.used, true);
+  assert.equal(oldRecord?.status, 'superseded');
 });
 
-test('verifyAuthCodeAndLink validates UUID, IGN, expiry, reuse, and enforces 1-to-1 linking', () => {
+test('normalizeAuthCode and parseFirestoreTimestampMs handle dashes, spaces, and Firestore timestamps', () => {
+  assert.equal(normalizeAuthCode('  ab-12 cd  '), 'AB12CD');
+  assert.equal(normalizeAuthCode('x9 8-7k2'), 'X987K2');
+
+  const ms = Date.UTC(2026, 5, 1, 10, 0, 0);
+  assert.equal(parseFirestoreTimestampMs(new Date(ms).toISOString()), ms);
+  assert.equal(parseFirestoreTimestampMs({ toMillis: () => ms }), ms);
+  assert.equal(parseFirestoreTimestampMs({ seconds: Math.floor(ms / 1000), nanoseconds: 0 }), ms);
+  assert.equal(parseFirestoreTimestampMs({ _seconds: Math.floor(ms / 1000), _nanoseconds: 500_000_000 }), ms + 500);
+  assert.equal(Number.isNaN(parseFirestoreTimestampMs('not-a-timestamp')), true);
+});
+
+test('verifyAuthCodeAndLink validates UUID, IGN, normalization, skew tolerance, distinct error reasons, reuse, and 1-to-1 linking', () => {
   const t0 = Date.UTC(2026, 0, 1, 12, 0, 0);
   const validUuid = '550e8400e29b41d4a716446655440000';
   const expectedUuid = '550e8400-e29b-41d4-a716-446655440000';
@@ -68,6 +87,7 @@ test('verifyAuthCodeAndLink validates UUID, IGN, expiry, reuse, and enforces 1-t
   });
   assert.equal(badUuid.ok, false);
   assert.equal(badUuid.status, 400);
+  assert.equal(badUuid.reason, 'INVALID_UUID');
 
   // Bad player
   const badPlayer = verifyAuthCodeAndLink({
@@ -80,8 +100,22 @@ test('verifyAuthCodeAndLink validates UUID, IGN, expiry, reuse, and enforces 1-t
   });
   assert.equal(badPlayer.ok, false);
   assert.equal(badPlayer.status, 400);
+  assert.equal(badPlayer.reason, 'INVALID_PLAYER');
 
-  // Wrong code
+  // Bad code format
+  const badFormat = verifyAuthCodeAndLink({
+    authCodes: issued.authCodes,
+    linkedAccounts: [],
+    uuid: validUuid,
+    player: 'xd_suraj',
+    code: 'AB',
+    nowMs: t0 + 1_000,
+  });
+  assert.equal(badFormat.ok, false);
+  assert.equal(badFormat.status, 400);
+  assert.equal(badFormat.reason, 'INVALID_CODE_FORMAT');
+
+  // Missing code returns NOT_FOUND (404)
   const wrongCode = verifyAuthCodeAndLink({
     authCodes: issued.authCodes,
     linkedAccounts: [],
@@ -91,27 +125,46 @@ test('verifyAuthCodeAndLink validates UUID, IGN, expiry, reuse, and enforces 1-t
     nowMs: t0 + 1_000,
   });
   assert.equal(wrongCode.ok, false);
-  assert.equal(wrongCode.status, 400);
+  assert.equal(wrongCode.status, 404);
+  assert.equal(wrongCode.reason, 'NOT_FOUND');
 
-  // Expired code
+  // Within clock skew tolerance is still accepted (not falsely expired)
+  const withinSkew = verifyAuthCodeAndLink({
+    authCodes: issued.authCodes,
+    linkedAccounts: [],
+    uuid: validUuid,
+    player: 'xd_suraj',
+    code: issued.record.code,
+    nowMs: t0 + AUTH_CODE_TTL_MS + Math.floor(AUTH_CODE_CLOCK_SKEW_MS / 2),
+  });
+  assert.equal(withinSkew.ok, true);
+
+  // Truly expired beyond clock skew tolerance returns EXPIRED (410)
   const expired = verifyAuthCodeAndLink({
     authCodes: issued.authCodes,
     linkedAccounts: [],
     uuid: validUuid,
     player: 'xd_suraj',
     code: issued.record.code,
-    nowMs: t0 + AUTH_CODE_TTL_MS + 1,
+    nowMs: t0 + AUTH_CODE_TTL_MS + AUTH_CODE_CLOCK_SKEW_MS + 1,
   });
   assert.equal(expired.ok, false);
-  assert.equal(expired.status, 400);
+  assert.equal(expired.status, 410);
+  assert.equal(expired.reason, 'EXPIRED');
 
-  // Valid link
+  // Valid link with lowercase + spaces + dash + Firestore Timestamp expiresAt
+  const spacedDashedCode = `  ${issued.record.code.slice(0, 3).toLowerCase()}-${issued.record.code.slice(3).toLowerCase()} `;
+  const firestoreTimestampCodes = issued.authCodes.map((c) =>
+    c.code === issued.record.code
+      ? { ...c, expiresAt: { toMillis: () => t0 + AUTH_CODE_TTL_MS } }
+      : c
+  );
   const ok = verifyAuthCodeAndLink({
-    authCodes: issued.authCodes,
+    authCodes: firestoreTimestampCodes,
     linkedAccounts: [],
     uuid: validUuid,
     player: 'xd_suraj',
-    code: issued.record.code.toLowerCase(),
+    code: spacedDashedCode,
     nowMs: t0 + 2_000,
   });
   assert.equal(ok.ok, true);
@@ -120,8 +173,9 @@ test('verifyAuthCodeAndLink validates UUID, IGN, expiry, reuse, and enforces 1-t
   assert.equal(ok.linkedAccount?.minecraft_username, 'xd_suraj');
   assert.equal(ok.linkedAccount?.user_id, 'user_1');
   assert.equal(ok.authCodes.find((c) => c.code === issued.record.code)?.used, true);
+  assert.equal(ok.authCodes.find((c) => c.code === issued.record.code)?.status, 'used');
 
-  // Reuse rejected
+  // Reuse rejected with ALREADY_USED (409)
   const reused = verifyAuthCodeAndLink({
     authCodes: ok.authCodes,
     linkedAccounts: ok.linkedAccounts,
@@ -131,7 +185,8 @@ test('verifyAuthCodeAndLink validates UUID, IGN, expiry, reuse, and enforces 1-t
     nowMs: t0 + 3_000,
   });
   assert.equal(reused.ok, false);
-  assert.equal(reused.status, 400);
+  assert.equal(reused.status, 409);
+  assert.equal(reused.reason, 'ALREADY_USED');
 
   // Relinking same UUID to another user replaces previous link (1-to-1)
   const issued2 = issueAuthCode({ authCodes: ok.authCodes, userId: 'user_2', nowMs: t0 + 4_000 });

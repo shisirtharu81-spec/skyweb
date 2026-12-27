@@ -17,7 +17,7 @@ import type {
 } from '../types/store.ts';
 import { DEFAULT_WEBSITE_CONFIG, THEME_PRESETS } from '../data/seedData.ts';
 
-export const BOOTSTRAP_ADMIN_EMAIL = 'shisirtharu16@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAIL = 'shisirtharu81@gmail.com';
 export const DEFAULT_NPR_PER_INR = 1.6;
 
 export const ORDER_STATUS_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {

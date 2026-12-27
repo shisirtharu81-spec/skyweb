@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { Firestore, WriteBatch } from 'firebase-admin/firestore';
+import { FieldValue, Timestamp, type Firestore, type WriteBatch } from 'firebase-admin/firestore';
 import type {
   AnnouncementItem,
   CouponItem,
@@ -16,14 +16,25 @@ import type {
   WebsiteVersionSnapshot,
 } from '../src/types/store.ts';
 import type {
+  AuthCodeErrorReason,
   AuthCodeRecord,
   LinkedAccountRecord,
   StoreBridgeMeta,
   StoreBridgeOrderRecord,
 } from './storeBridge.ts';
-import { DEFAULT_STOREBRIDGE_META } from './storeBridge.ts';
+import {
+  AUTH_CODE_CLOCK_SKEW_MS,
+  AUTH_CODE_TTL_MS,
+  DEFAULT_STOREBRIDGE_META,
+  generateLinkCode,
+  isValidMinecraftUuid,
+  normalizeAuthCode,
+  normalizeMinecraftUuid,
+  parseFirestoreTimestampMs,
+  resolveAuthCodeExpiryMs,
+} from './storeBridge.ts';
 import type { ActivityLogEntry, PersistedStoreState, PluginHeartbeatMeta } from './storeState.ts';
-import { maskPlayerName, parseTimestampToIsoDate } from '../src/utils/storeLogic.ts';
+import { maskPlayerName, parseTimestampToIsoDate, validateMinecraftUsername } from '../src/utils/storeLogic.ts';
 import { withFirestoreContext } from './firebaseAdmin.ts';
 
 const MAX_BATCH_OPS = 400;
@@ -705,8 +716,12 @@ export function createFirestoreStorePersistence(db: Firestore) {
         .doc('stateMeta')
         .set({ updatedAt: payload.updatedAt }, { merge: true })
     );
+    const verifiedDraftDoc = await getDocTracked(COLLECTIONS.websiteConfig, 'draft');
+    if (!verifiedDraftDoc.exists) {
+      throw new Error('Verified Firestore read-back failed after saving website draft.');
+    }
     return {
-      websiteDraft: payload,
+      websiteDraft: verifiedDraftDoc.data() as Record<string, unknown>,
       websitePublished: publishedDoc.exists
         ? (publishedDoc.data() as Record<string, unknown>)
         : null,
@@ -838,10 +853,20 @@ export function createFirestoreStorePersistence(db: Firestore) {
 
     await commitOpsInBatches(db, ops);
 
+    const [verifiedPublishedDoc, verifiedSiteConfigDoc] = await Promise.all([
+      getDocTracked(COLLECTIONS.websiteConfig, 'published'),
+      getDocTracked(COLLECTIONS.siteConfig, 'main'),
+    ]);
+    if (!verifiedPublishedDoc.exists || !verifiedSiteConfigDoc.exists) {
+      throw new Error('Verified Firestore read-back failed after publishing website config.');
+    }
+    const verifiedPublished = verifiedPublishedDoc.data() as Record<string, unknown>;
+    const verifiedSiteConfig = verifiedSiteConfigDoc.data() as Record<string, unknown>;
+
     return {
-      websitePublished: publishedPayload,
-      websiteDraft: publishedPayload,
-      siteConfig: mergedSiteConfig,
+      websitePublished: verifiedPublished,
+      websiteDraft: verifiedPublished,
+      siteConfig: verifiedSiteConfig,
       websiteVersions: nextVersions,
     };
   }
@@ -900,14 +925,46 @@ export function createFirestoreStorePersistence(db: Firestore) {
     return { websiteDraft: null, websitePublished: null };
   }
 
+  async function readSingletonDoc(
+    collectionName: string,
+    docId: string
+  ): Promise<Record<string, unknown> | null> {
+    const snap = await getDocTracked(collectionName, docId);
+    return snap.exists ? (snap.data() as Record<string, unknown>) : null;
+  }
+
+  async function saveSingletonWithReadBack(
+    collectionName: string,
+    docId: string,
+    payload: Record<string, unknown>,
+    merge = true
+  ): Promise<Record<string, unknown>> {
+    const ref = db.collection(collectionName).doc(docId);
+    const clean = stripUndefinedDeep(payload);
+    const nowIso = new Date().toISOString();
+    await Promise.all([
+      withFirestoreContext('set', `${collectionName}/${docId}`, () =>
+        merge ? ref.set(clean, { merge: true }) : ref.set(clean)
+      ),
+      withFirestoreContext('set', `${COLLECTIONS.serverMeta}/stateMeta`, () =>
+        db.collection(COLLECTIONS.serverMeta).doc('stateMeta').set({ updatedAt: nowIso }, { merge: true })
+      ),
+    ]);
+    const verified = await getDocTracked(collectionName, docId);
+    if (!verified.exists) {
+      throw new Error(`Firestore read-back failed for ${collectionName}/${docId}.`);
+    }
+    return verified.data() as Record<string, unknown>;
+  }
+
   async function upsertCollectionItem(
     key: CollectionKey,
     item: Record<string, unknown>,
     idField: 'id' | 'uid' = 'id',
     replace = false
-  ): Promise<void> {
+  ): Promise<Record<string, unknown> | null> {
     const targetId = String(item[idField] || '').trim();
-    if (!targetId) return;
+    if (!targetId) return null;
     const docId = safeDocId(targetId);
     const colName = COLLECTIONS[key];
     const ref = db.collection(colName).doc(docId);
@@ -923,6 +980,11 @@ export function createFirestoreStorePersistence(db: Firestore) {
           .set({ updatedAt: new Date().toISOString() }, { merge: true })
       ),
     ]);
+    const verified = await getDocTracked(colName, docId);
+    if (!verified.exists) {
+      throw new Error(`Firestore read-back failed for ${colName}/${docId}.`);
+    }
+    return verified.data() as Record<string, unknown>;
   }
 
   async function deleteCollectionItem(
@@ -1092,6 +1154,432 @@ export function createFirestoreStorePersistence(db: Firestore) {
     return writeState(merged, current);
   }
 
+  async function getPlayerLinkStatus(userId: string, nowMs = Date.now()) {
+    const [linksSnap, codesSnap] = await Promise.all([
+      withFirestoreContext('list', `${COLLECTIONS.linkedAccounts}?user_id=${userId}`, () =>
+        db.collection(COLLECTIONS.linkedAccounts).where('user_id', '==', userId).limit(5).get()
+      ),
+      withFirestoreContext('list', `${COLLECTIONS.authCodes}?user_id=${userId}`, () =>
+        db.collection(COLLECTIONS.authCodes).where('user_id', '==', userId).limit(25).get()
+      ),
+    ]);
+
+    const accounts = linksSnap.docs.map((d) => d.data() as LinkedAccountRecord);
+    const account = accounts.sort(
+      (a, b) =>
+        (parseFirestoreTimestampMs(b.linkedAt ?? b.linked_at) || 0) -
+        (parseFirestoreTimestampMs(a.linkedAt ?? a.linked_at) || 0)
+    )[0] || null;
+
+    const codes = codesSnap.docs
+      .map((d) => d.data() as AuthCodeRecord)
+      .filter((entry) => {
+        if (entry.used || entry.status === 'used' || entry.status === 'superseded' || entry.status === 'expired') {
+          return false;
+        }
+        const { expiresMs } = resolveAuthCodeExpiryMs(entry);
+        if (!Number.isFinite(expiresMs)) return true;
+        return expiresMs + AUTH_CODE_CLOCK_SKEW_MS > nowMs;
+      })
+      .sort((a, b) => {
+        const aMs = parseFirestoreTimestampMs(a.createdAt ?? a.created_at) || 0;
+        const bMs = parseFirestoreTimestampMs(b.createdAt ?? b.created_at) || 0;
+        return bMs - aMs;
+      });
+
+    const active = codes[0] || null;
+    const normalizedActive = active
+      ? (() => {
+          const { expiresMs, createdMs } = resolveAuthCodeExpiryMs(active);
+          const expiresIso = Number.isFinite(expiresMs)
+            ? new Date(expiresMs).toISOString()
+            : active.expires_at;
+          const createdIso = Number.isFinite(createdMs)
+            ? new Date(createdMs).toISOString()
+            : active.created_at;
+          return {
+            code: normalizeAuthCode(active.code),
+            expires_at: expiresIso,
+            expiresAt: expiresIso,
+            created_at: createdIso,
+            status: 'pending' as const,
+            command: `/auth ${normalizeAuthCode(active.code)}`,
+          };
+        })()
+      : null;
+
+    return {
+      linked: Boolean(account),
+      account: account
+        ? {
+            id: account.id,
+            minecraft_uuid: account.minecraft_uuid,
+            minecraft_username: account.minecraft_username,
+            user_id: account.user_id,
+            linked_at:
+              typeof account.linked_at === 'string' && account.linked_at
+                ? account.linked_at
+                : new Date(parseFirestoreTimestampMs(account.linkedAt) || nowMs).toISOString(),
+          }
+        : null,
+      activeCode: normalizedActive,
+    };
+  }
+
+  async function issueAuthCodeDirect(params: {
+    userId: string;
+    minecraftUsername?: string;
+    nowMs?: number;
+  }): Promise<{
+    code: string;
+    expires_at: string;
+    expiresAt: string;
+    created_at: string;
+    status: 'pending';
+    used: false;
+    ttlSeconds: number;
+    command: string;
+  }> {
+    const nowMs = params.nowMs ?? Date.now();
+    const cleanIgnInput = (params.minecraftUsername || '').trim().slice(0, 16);
+
+    const [userSnap, prevCodesSnap] = await Promise.all([
+      withFirestoreContext('get', `${COLLECTIONS.users}/${params.userId}`, () =>
+        db.collection(COLLECTIONS.users).doc(params.userId).get()
+      ),
+      withFirestoreContext('list', `${COLLECTIONS.authCodes}?user_id=${params.userId}`, () =>
+        db.collection(COLLECTIONS.authCodes).where('user_id', '==', params.userId).limit(25).get()
+      ),
+    ]);
+
+    const existingIgn =
+      cleanIgnInput ||
+      (userSnap.exists && typeof userSnap.data()?.minecraftUsername === 'string'
+        ? String(userSnap.data()!.minecraftUsername).trim().slice(0, 16)
+        : '');
+
+    const col = db.collection(COLLECTIONS.authCodes);
+    const activeExisting = new Set(
+      prevCodesSnap.docs.map((d) => normalizeAuthCode(d.data()?.code || d.id))
+    );
+
+    let chosenCode = '';
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const candidate = generateLinkCode(activeExisting);
+      const existsSnap = await withFirestoreContext('get', `${COLLECTIONS.authCodes}/${candidate}`, () =>
+        col.doc(candidate).get()
+      );
+      if (!existsSnap.exists) {
+        chosenCode = candidate;
+        break;
+      }
+      activeExisting.add(candidate);
+    }
+    if (!chosenCode) {
+      chosenCode = generateLinkCode(activeExisting);
+    }
+
+    const createdIso = new Date(nowMs).toISOString();
+    const expiresMs = nowMs + AUTH_CODE_TTL_MS;
+    const expiresIso = new Date(expiresMs).toISOString();
+
+    const batch = db.batch();
+    for (const docSnap of prevCodesSnap.docs) {
+      const data = docSnap.data() as Partial<AuthCodeRecord>;
+      if (!data.used && data.status !== 'used' && data.status !== 'superseded') {
+        batch.update(docSnap.ref, {
+          used: true,
+          status: 'superseded',
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+    }
+
+    const docRef = col.doc(chosenCode);
+    batch.set(docRef, {
+      code: chosenCode,
+      user_id: params.userId,
+      minecraft_username: existingIgn,
+      used: false,
+      status: 'pending',
+      created_at: createdIso,
+      expires_at: expiresIso,
+      createdAt: FieldValue.serverTimestamp(),
+      expiresAt: Timestamp.fromMillis(expiresMs),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+
+    await withFirestoreContext('batch.commit', `${COLLECTIONS.authCodes}/${chosenCode}`, () =>
+      batch.commit()
+    );
+
+    // Verify document read-back from Firestore so we never lie about persistence
+    const verifySnap = await withFirestoreContext('get', `${COLLECTIONS.authCodes}/${chosenCode}`, () =>
+      docRef.get()
+    );
+    if (!verifySnap.exists) {
+      throw new Error(`Pairing code ${chosenCode} failed read-back verification in Firestore.`);
+    }
+
+    return {
+      code: chosenCode,
+      expires_at: expiresIso,
+      expiresAt: expiresIso,
+      created_at: createdIso,
+      status: 'pending',
+      used: false,
+      ttlSeconds: Math.round(AUTH_CODE_TTL_MS / 1000),
+      command: `/auth ${chosenCode}`,
+    };
+  }
+
+  async function verifyAuthCodeDirect(params: {
+    code: unknown;
+    uuid: unknown;
+    player: unknown;
+    nowMs?: number;
+    clockSkewMs?: number;
+  }): Promise<{
+    ok: boolean;
+    status: number;
+    reason?: AuthCodeErrorReason;
+    error?: string;
+    linkedAccount?: LinkedAccountRecord;
+    debug: Record<string, unknown>;
+  }> {
+    const serverNowMs = params.nowMs ?? Date.now();
+    const skewMs = params.clockSkewMs ?? AUTH_CODE_CLOCK_SKEW_MS;
+    const rawCode = typeof params.code === 'string' ? params.code : String(params.code ?? '');
+    const normalizedCode = normalizeAuthCode(rawCode);
+    const rawPlayer = String(params.player ?? '').trim();
+
+    if (!isValidMinecraftUuid(params.uuid)) {
+      return {
+        ok: false,
+        status: 400,
+        reason: 'INVALID_UUID',
+        error: 'A valid Minecraft UUID is required.',
+        debug: {
+          normalizedCode,
+          player: rawPlayer,
+          uuidValid: false,
+          serverNowIso: new Date(serverNowMs).toISOString(),
+        },
+      };
+    }
+
+    const playerCheck = validateMinecraftUsername(rawPlayer);
+    if (!playerCheck.valid) {
+      return {
+        ok: false,
+        status: 400,
+        reason: 'INVALID_PLAYER',
+        error: playerCheck.error || 'A valid Minecraft username is required.',
+        debug: {
+          normalizedCode,
+          player: rawPlayer,
+          playerValid: false,
+          serverNowIso: new Date(serverNowMs).toISOString(),
+        },
+      };
+    }
+
+    if (!/^[A-Z0-9]{6}$/.test(normalizedCode)) {
+      return {
+        ok: false,
+        status: 400,
+        reason: 'INVALID_CODE_FORMAT',
+        error: 'Auth code must be a 6-character alphanumeric code.',
+        debug: {
+          rawCodeLength: rawCode.length,
+          normalizedCode,
+          player: playerCheck.cleaned,
+          serverNowIso: new Date(serverNowMs).toISOString(),
+        },
+      };
+    }
+
+    const normalizedUuid = normalizeMinecraftUuid(String(params.uuid));
+    const authCol = db.collection(COLLECTIONS.authCodes);
+    const linkCol = db.collection(COLLECTIONS.linkedAccounts);
+    const directRef = authCol.doc(normalizedCode);
+
+    // Fallback lookup outside transaction in case a legacy doc used a non-normalized doc ID
+    const directExists = await withFirestoreContext('get', `${COLLECTIONS.authCodes}/${normalizedCode}`, () =>
+      directRef.get()
+    );
+    let targetRef = directRef;
+    let foundViaFallback = false;
+
+    if (!directExists.exists) {
+      const querySnap = await withFirestoreContext(
+        'list',
+        `${COLLECTIONS.authCodes}?code=${normalizedCode}`,
+        () => authCol.where('code', '==', normalizedCode).limit(1).get()
+      );
+      if (!querySnap.empty) {
+        targetRef = querySnap.docs[0].ref;
+        foundViaFallback = true;
+      } else {
+        return {
+          ok: false,
+          status: 404,
+          reason: 'NOT_FOUND',
+          error: 'Pairing code not found. Double-check the code or generate a new one from your dashboard.',
+          debug: {
+            normalizedCode,
+            docPath: `${COLLECTIONS.authCodes}/${normalizedCode}`,
+            foundViaFallback: false,
+            player: playerCheck.cleaned,
+            uuid: normalizedUuid,
+            serverNowIso: new Date(serverNowMs).toISOString(),
+          },
+        };
+      }
+    }
+
+    return withFirestoreContext('transaction', `${COLLECTIONS.authCodes}/${targetRef.id}`, () =>
+      db.runTransaction(async (tx) => {
+        const codeSnap = await tx.get(targetRef);
+        if (!codeSnap.exists) {
+          return {
+            ok: false,
+            status: 404,
+            reason: 'NOT_FOUND' as AuthCodeErrorReason,
+            error: 'Pairing code not found. Double-check the code or generate a new one from your dashboard.',
+            debug: {
+              normalizedCode,
+              docPath: `${COLLECTIONS.authCodes}/${targetRef.id}`,
+              foundViaFallback,
+              player: playerCheck.cleaned,
+              serverNowIso: new Date(serverNowMs).toISOString(),
+            },
+          };
+        }
+
+        const data = codeSnap.data() as AuthCodeRecord;
+        const { createdMs, expiresMs, usedFallbackExpiry } = resolveAuthCodeExpiryMs(data);
+        const nowIso = new Date(serverNowMs).toISOString();
+        const debugBase = {
+          normalizedCode,
+          docPath: `${COLLECTIONS.authCodes}/${targetRef.id}`,
+          foundViaFallback,
+          userId: data.user_id,
+          storedStatus: data.status ?? null,
+          storedUsed: Boolean(data.used),
+          createdAtIso: Number.isFinite(createdMs) ? new Date(createdMs).toISOString() : null,
+          expiresAtIso: Number.isFinite(expiresMs) ? new Date(expiresMs).toISOString() : null,
+          usedFallbackExpiry,
+          serverNowIso: nowIso,
+          remainingMs: Number.isFinite(expiresMs) ? expiresMs - serverNowMs : null,
+          skewToleranceMs: skewMs,
+        };
+
+        if (data.used || data.status === 'used' || data.status === 'superseded') {
+          return {
+            ok: false,
+            status: 409,
+            reason: 'ALREADY_USED' as AuthCodeErrorReason,
+            error:
+              data.status === 'superseded'
+                ? 'This pairing code was replaced by a newer code. Use your latest code.'
+                : 'This pairing code has already been used.',
+            debug: debugBase,
+          };
+        }
+
+        if (
+          data.status === 'expired' ||
+          (Number.isFinite(expiresMs) && serverNowMs > expiresMs + skewMs)
+        ) {
+          tx.update(targetRef, {
+            status: 'expired',
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return {
+            ok: false,
+            status: 410,
+            reason: 'EXPIRED' as AuthCodeErrorReason,
+            error:
+              'This pairing code has expired (codes last 15 minutes). Generate a new code from your dashboard.',
+            debug: debugBase,
+          };
+        }
+
+        // Enforce 1-to-1 link per user_id and minecraft_uuid
+        const [existingByUserSnap, existingByUuidSnap] = await Promise.all([
+          tx.get(linkCol.where('user_id', '==', data.user_id).limit(10)),
+          tx.get(linkCol.where('minecraft_uuid', '==', normalizedUuid).limit(10)),
+        ]);
+
+        const existingUserLink = existingByUserSnap.docs[0];
+        const linkId = existingUserLink?.id || `lnk_${serverNowMs}_${crypto.randomBytes(3).toString('hex')}`;
+
+        for (const docSnap of [...existingByUserSnap.docs, ...existingByUuidSnap.docs]) {
+          if (docSnap.id !== linkId) {
+            tx.delete(docSnap.ref);
+          }
+        }
+
+        const linkedAccount: LinkedAccountRecord = {
+          id: linkId,
+          minecraft_uuid: normalizedUuid,
+          minecraft_username: playerCheck.cleaned,
+          user_id: data.user_id,
+          linked_at: nowIso,
+        };
+
+        tx.update(targetRef, {
+          used: true,
+          status: 'used',
+          used_at: nowIso,
+          usedAt: FieldValue.serverTimestamp(),
+          minecraft_username: playerCheck.cleaned,
+          linked_uuid: normalizedUuid,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        tx.set(linkCol.doc(linkId), {
+          ...linkedAccount,
+          linkedAt: FieldValue.serverTimestamp(),
+        });
+
+        tx.set(
+          db.collection(COLLECTIONS.users).doc(data.user_id),
+          {
+            minecraftUsername: playerCheck.cleaned,
+            updatedAt: nowIso,
+          },
+          { merge: true }
+        );
+
+        return {
+          ok: true,
+          status: 200,
+          linkedAccount,
+          debug: debugBase,
+        };
+      })
+    );
+  }
+
+  async function unlinkPlayerAccountDirect(userId: string): Promise<number> {
+    const snap = await withFirestoreContext(
+      'list',
+      `${COLLECTIONS.linkedAccounts}?user_id=${userId}`,
+      () => db.collection(COLLECTIONS.linkedAccounts).where('user_id', '==', userId).limit(20).get()
+    );
+    if (snap.empty) return 0;
+    const batch = db.batch();
+    for (const d of snap.docs) {
+      batch.delete(d.ref);
+    }
+    await withFirestoreContext('batch.commit', `${COLLECTIONS.linkedAccounts}?user_id=${userId}`, () =>
+      batch.commit()
+    );
+    return snap.size;
+  }
+
   return {
     readState,
     writeState,
@@ -1103,6 +1591,12 @@ export function createFirestoreStorePersistence(db: Firestore) {
     discardWebsiteDraft,
     upsertCollectionItem,
     deleteCollectionItem,
+    readSingletonDoc,
+    saveSingletonWithReadBack,
+    getPlayerLinkStatus,
+    issueAuthCodeDirect,
+    verifyAuthCodeDirect,
+    unlinkPlayerAccountDirect,
     getRecentPublicPurchases,
     getPublicPayload,
     exportBackupPayload,

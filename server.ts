@@ -11,6 +11,7 @@ import {
   enqueueDeliveriesForOrder,
   getOptionalIntegrationEnvStatus,
   maskSecret,
+  verifyTimingSafeKey,
 } from './server/deliveryEngine.ts';
 import {
   formatDatabaseError,
@@ -18,12 +19,15 @@ import {
   getFirebaseAdminConfig,
   getFirebaseAdminDb,
   isFirestoreNotFoundError,
+  withFirestoreContext,
 } from './server/firebaseAdmin.ts';
 import { createFirestoreStorePersistence } from './server/firestoreStore.ts';
 import {
   createFirebaseAuthMiddleware,
   createFirestoreUserRoleReader,
   extractBearerToken,
+  isBootstrapAdminEmail,
+  isNormalizedAdminRole,
   isTrustedSameOrigin,
   type AuthenticatedRequest,
 } from './server/firebaseAuth.ts';
@@ -34,6 +38,7 @@ import {
   getEsewaEndpoints,
   isEsewaTerminalFailureStatus,
   normalizeEsewaMode,
+  validateEsewaEnv,
   verifyEsewaCallbackSignature,
   verifyEsewaTransactionStatus,
 } from './server/esewaService.ts';
@@ -45,14 +50,12 @@ import {
   getPendingStoreBridgeOrders,
   hasDuplicateTransactionId,
   isStoreBridgeOnline,
-  issueAuthCode,
   markStoreBridgeOrderClaimed,
   markStoreBridgeOrderFailed,
   markStoreBridgeOrderPaid,
   MAX_COMMANDS_PER_PRODUCT,
   normalizeStoreBridgeCommandList,
   rejectStoreBridgeOrder,
-  verifyAuthCodeAndLink,
 } from './server/storeBridge.ts';
 import type { PersistedStoreState } from './server/storeState.ts';
 import { DEFAULT_RUNTIME_SETTINGS } from './src/data/seedData.ts';
@@ -255,10 +258,12 @@ async function startServer() {
       const trustedSameOrigin = isTrustedSameOrigin(req);
       const allowedOrigins = (process.env.PLUGIN_CORS_ORIGINS || '')
         .split(',')
-        .map((o) => o.trim().toLowerCase())
+        .map((o) => o.trim().toLowerCase().replace(/\/+$/, ''))
         .filter(Boolean);
-      const normalizedOrigin = origin.trim().toLowerCase();
-      if (trustedSameOrigin || allowedOrigins.includes(normalizedOrigin)) {
+      const normalizedOrigin = origin.trim().toLowerCase().replace(/\/+$/, '');
+      const isAiStudioPreviewOrigin =
+        /^https:\/\/ais-(dev|pre)-[a-z0-9-]+\.[a-z0-9-]+\.run\.app$/.test(normalizedOrigin);
+      if (trustedSameOrigin || isAiStudioPreviewOrigin || allowedOrigins.includes(normalizedOrigin)) {
         res.setHeader('Access-Control-Allow-Origin', origin);
         res.setHeader('Vary', 'Origin');
       }
@@ -266,7 +271,7 @@ async function startServer() {
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
-      'Content-Type, X-Pairing-Code, X-Volex-Plugin-Key, Authorization'
+      'Content-Type, X-Pairing-Code, X-Volex-Plugin-Key, X-Auth-Code, X-Requested-With, Authorization'
     );
     res.setHeader('Access-Control-Max-Age', '600');
     if (req.method === 'OPTIONS') {
@@ -309,9 +314,18 @@ async function startServer() {
       res.status(429).json({ error: 'Plugin polling rate limit exceeded.' });
       return;
     }
+    const secrets = await secretsManager.readSecrets();
+    if (!secrets.pluginApiKey) {
+      res.status(503).json({
+        error:
+          'Minecraft plugin API key is not configured. Set MINECRAFT_PLUGIN_API_KEY in server environment variables.',
+        code: 'PLUGIN_KEY_NOT_CONFIGURED',
+      });
+      return;
+    }
     const headerKey =
       (req.headers['x-volex-plugin-key'] as string | undefined) || extractBearerToken(req);
-    if (!(await secretsManager.verifyPluginKey(headerKey))) {
+    if (!verifyTimingSafeKey(headerKey, secrets.pluginApiKey)) {
       res.status(401).json({ error: 'Invalid Minecraft plugin API key.' });
       return;
     }
@@ -320,24 +334,88 @@ async function startServer() {
 
   const requireStoreBridgeAuth: express.RequestHandler = asyncRoute(async (req, res, next) => {
     if (!checkRateLimit(`storebridge:${getClientIp(req)}`, 180)) {
-      res.status(429).json({ error: 'StoreBridge polling rate limit exceeded.' });
+      res.status(429).json({
+        success: false,
+        ok: false,
+        reason: 'RATE_LIMITED',
+        error: 'StoreBridge polling rate limit exceeded.',
+      });
       return;
     }
-    const pairingHeader = req.get('X-Pairing-Code');
-    if (!pairingHeader || !(await secretsManager.verifyPairingCode(pairingHeader))) {
-      res.status(401).json({ error: 'Invalid or missing X-Pairing-Code header.' });
+
+    const secrets = await secretsManager.readSecrets();
+    const pairingConfigured = Boolean(secrets.pairingCode);
+    const pluginKeyConfigured = Boolean(secrets.pluginApiKey);
+
+    const xPairing = req.get('X-Pairing-Code')?.trim();
+    const xPluginKey = req.get('X-Volex-Plugin-Key')?.trim();
+    const bearer = extractBearerToken(req)?.trim();
+    const providedHeaderName = xPairing
+      ? 'X-Pairing-Code'
+      : xPluginKey
+        ? 'X-Volex-Plugin-Key'
+        : bearer
+          ? 'Authorization'
+          : 'none';
+    const providedKey = xPairing || xPluginKey || bearer || '';
+
+    if (!pairingConfigured && !pluginKeyConfigured) {
+      console.warn('[StoreBridge Auth FAILED] No PAIRING_CODE or MINECRAFT_PLUGIN_API_KEY configured', {
+        path: req.originalUrl,
+        method: req.method,
+        origin: req.headers.origin || null,
+        providedHeaderName,
+        databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
+      });
+      res.status(503).json({
+        success: false,
+        ok: false,
+        reason: 'INVALID_API_KEY',
+        code: 'PAIRING_CODE_NOT_CONFIGURED',
+        error:
+          'StoreBridge pairing code is not configured. Set PAIRING_CODE or MINECRAFT_PLUGIN_API_KEY in server environment variables (or generate one in Admin -> StoreBridge).',
+      });
       return;
     }
-    const state = await storePersistence.readState();
-    await storePersistence.writeState({
-      ...state,
-      storebridgeMeta: {
-        ...DEFAULT_STOREBRIDGE_META,
-        ...(state.storebridgeMeta || {}),
-        lastPluginPingAt: new Date().toISOString(),
-        lastPluginEndpoint: req.path,
-      },
-    }, state);
+
+    const matchesPairing = pairingConfigured && verifyTimingSafeKey(providedKey, secrets.pairingCode);
+    const matchesPluginKey = pluginKeyConfigured && verifyTimingSafeKey(providedKey, secrets.pluginApiKey);
+
+    if (!providedKey || (!matchesPairing && !matchesPluginKey)) {
+      console.warn('[StoreBridge Auth FAILED] INVALID_API_KEY', {
+        path: req.originalUrl,
+        method: req.method,
+        origin: req.headers.origin || null,
+        providedHeaderName,
+        providedLength: providedKey.length,
+        pairingConfigured,
+        pluginKeyConfigured,
+        databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
+      });
+      res.status(401).json({
+        success: false,
+        ok: false,
+        reason: 'INVALID_API_KEY',
+        code: 'INVALID_API_KEY',
+        error:
+          'Invalid or missing API key header. Send matching PAIRING_CODE in X-Pairing-Code or MINECRAFT_PLUGIN_API_KEY in X-Volex-Plugin-Key.',
+      });
+      return;
+    }
+
+    void firestoreDb
+      .collection('serverMeta')
+      .doc('storebridgeMeta')
+      .set(
+        {
+          lastPluginPingAt: new Date().toISOString(),
+          lastPluginEndpoint: req.path,
+        },
+        { merge: true }
+      )
+      .catch((err) => {
+        console.warn('[StoreBridge Meta] Failed to update lastPluginPingAt:', err instanceof Error ? err.message : err);
+      });
     next();
   });
 
@@ -346,18 +424,26 @@ async function startServer() {
       storePersistence.readState(),
       secretsManager.readSecrets(),
     ]);
+    const optionalEnv = getOptionalIntegrationEnvStatus();
     const meta = {
       ...DEFAULT_STOREBRIDGE_META,
       ...(state.storebridgeMeta || {}),
     };
     const sbOrders = state.storebridge_orders || [];
     const linked = state.linked_accounts || [];
+    const pairingCodeConfigured = Boolean(secrets.pairingCode);
+    const missingEnvVars = pairingCodeConfigured ? [] : ['PAIRING_CODE'];
     return {
       online: isStoreBridgeOnline(meta.lastPluginPingAt),
       lastPluginPingAt: meta.lastPluginPingAt,
       lastPluginEndpoint: meta.lastPluginEndpoint,
       pairingCode: secrets.pairingCode,
-      maskedPairingCode: maskSecret(secrets.pairingCode, 6),
+      maskedPairingCode: pairingCodeConfigured
+        ? maskSecret(secrets.pairingCode, 6)
+        : 'Not configured',
+      pairingCodeConfigured,
+      missingEnvVars,
+      warnings: optionalEnv.warnings.filter((w) => w.includes('PLUGIN_CORS_ORIGINS')),
       autoQueueOnUnverifiedOrder: Boolean(meta.autoQueueOnUnverifiedOrder),
       pendingPaymentCount: sbOrders.filter((o) => o.status === 'PENDING_PAYMENT').length,
       awaitingVerificationCount: sbOrders.filter((o) => o.status === 'AWAITING_VERIFICATION').length,
@@ -382,14 +468,28 @@ async function startServer() {
   };
 
   const buildEsewaAdminStatus = async () => {
+    const envValidation = validateEsewaEnv();
     const cfg = await secretsManager.getEsewaConfig();
     const endpoints = getEsewaEndpoints(cfg.mode);
+    const missingEnvVars: string[] = [];
+    if (!cfg.merchantCode) missingEnvVars.push('ESEWA_MERCHANT_CODE');
+    if (!cfg.secretKey) missingEnvVars.push('ESEWA_SECRET_KEY');
+    const configured = Boolean(cfg.merchantCode && cfg.secretKey && envValidation.modeValid);
+    const configError = !envValidation.modeValid
+      ? envValidation.error
+      : missingEnvVars.length > 0
+        ? `Missing required eSewa configuration: ${missingEnvVars.join(', ')}.`
+        : null;
     return {
-      configured: Boolean(cfg.merchantCode && cfg.secretKey),
+      configured,
       mode: cfg.mode,
+      modeValid: envValidation.modeValid,
       merchantCode: cfg.merchantCode,
       merchantCodeMasked: cfg.merchantCode ? maskSecret(cfg.merchantCode, 4) : 'Not configured',
       secretConfigured: Boolean(cfg.secretKey),
+      missingEnvVars,
+      warnings: envValidation.warnings,
+      configError,
       formUrl: endpoints.formUrl,
       statusCheckUrl: endpoints.statusCheckUrl,
       successCallbackPath: '/api/payments/esewa/callback/success',
@@ -402,6 +502,7 @@ async function startServer() {
       storePersistence.readState(),
       secretsManager.readSecrets(),
     ]);
+    const optionalEnv = getOptionalIntegrationEnvStatus();
     const hb = state.pluginHeartbeat || {
       lastHeartbeatAt: null,
       pluginVersion: null,
@@ -411,6 +512,7 @@ async function startServer() {
     const isConnected =
       Boolean(hb.lastHeartbeatAt) &&
       Date.now() - new Date(hb.lastHeartbeatAt!).getTime() < 5 * 60_000;
+    const pluginKeyConfigured = Boolean(secrets.pluginApiKey);
 
     return {
       pluginConnected: isConnected,
@@ -418,7 +520,12 @@ async function startServer() {
       pluginVersion: hb.pluginVersion,
       tps: hb.tps,
       onlinePlayersReported: hb.onlinePlayersReported,
-      maskedPluginKey: maskSecret(secrets.pluginApiKey, 6),
+      pluginKeyConfigured,
+      maskedPluginKey: pluginKeyConfigured
+        ? maskSecret(secrets.pluginApiKey, 6)
+        : 'Not configured',
+      missingEnvVars: pluginKeyConfigured ? [] : ['MINECRAFT_PLUGIN_API_KEY'],
+      warnings: optionalEnv.warnings.filter((w) => w.includes('PLUGIN_CORS_ORIGINS')),
       rconConfigured: Boolean(secrets.rconHost && secrets.rconPassword),
       rconHostMasked: secrets.rconHost ? maskSecret(secrets.rconHost, 4) : 'Not configured',
       rconPort: secrets.rconPort,
@@ -440,18 +547,38 @@ async function startServer() {
       storage: 'firestore',
       projectId: firebaseConfig.projectId,
       databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
+      serviceAccountConfigured: Boolean(firebaseConfig.serviceAccount),
+      ...(firebaseConfig.serviceAccountWarning
+        ? { serviceAccountWarning: firebaseConfig.serviceAccountWarning }
+        : {}),
     });
   });
 
   app.get('/api/server-status', asyncRoute(async (req, res) => {
     const ip = sanitizeServerAddress(req.query.ip);
     const status = await queryMinecraftServer(ip);
-    const state = await storePersistence.readState();
-    const settings = state.storeSettings || DEFAULT_RUNTIME_SETTINGS;
+    let settings: Partial<StoreRuntimeSettings> = DEFAULT_RUNTIME_SETTINGS;
+    let settingsUnavailable = false;
+    try {
+      const snap = await firestoreDb.collection('storeSettings').doc('main').get();
+      if (snap.exists) {
+        settings = {
+          ...DEFAULT_RUNTIME_SETTINGS,
+          ...(snap.data() as Partial<StoreRuntimeSettings>),
+        };
+      }
+    } catch (err) {
+      settingsUnavailable = true;
+      const dbErr = formatDatabaseError(err);
+      console.warn(
+        `[ServerStatus] Could not read storeSettings/main (${dbErr.code}): ${dbErr.error}`
+      );
+    }
     res.json({
       ...status,
       maintenanceMode: Boolean(settings.maintenanceMode),
-      maintenanceMessage: settings.maintenanceMessage,
+      maintenanceMessage: settings.maintenanceMessage || DEFAULT_RUNTIME_SETTINGS.maintenanceMessage,
+      ...(settingsUnavailable ? { settingsUnavailable: true } : {}),
     });
   }));
 
@@ -530,18 +657,51 @@ async function startServer() {
   // Verified Firebase ID token & Firestore users/{uid}.role check
   app.get('/api/auth/me', requireFirebaseAuth, asyncRoute(async (req, res) => {
     const identity = (req as AuthenticatedRequest).user!;
-    const state = await storePersistence.readState();
-    const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
+    const userRef = firestoreDb.collection('users').doc(identity.uid);
+    const userSnap = await withFirestoreContext('get', `users/${identity.uid}`, () =>
+      userRef.get()
+    );
+    let existing = userSnap.exists
+      ? ({ uid: userSnap.id, ...(userSnap.data() || {}) } as Record<string, unknown>)
+      : null;
+
     const isAdminUser = identity.role === 'admin';
+    if (
+      isAdminUser &&
+      isBootstrapAdminEmail(identity.email) &&
+      (!existing || !isNormalizedAdminRole(existing.role))
+    ) {
+      const nowIso = new Date().toISOString();
+      const provisioned: Record<string, unknown> = {
+        uid: identity.uid,
+        email: identity.email,
+        displayName:
+          (typeof existing?.displayName === 'string' && existing.displayName) ||
+          identity.displayName,
+        photoURL:
+          (typeof existing?.photoURL === 'string' && existing.photoURL) ||
+          identity.photoURL ||
+          '',
+        role: 'admin',
+        status: existing?.status === 'Suspended' ? 'Suspended' : 'Active',
+        updatedAt: nowIso,
+        ...(!existing?.createdAt ? { createdAt: nowIso } : {}),
+      };
+      await withFirestoreContext('set', `users/${identity.uid}`, () =>
+        userRef.set(provisioned, { merge: true })
+      );
+      existing = { ...(existing || {}), ...provisioned };
+    }
+
     res.json({
       uid: identity.uid,
       email: identity.email,
       emailVerified: identity.emailVerified,
-      displayName: existing?.displayName || identity.displayName,
-      photoURL: existing?.photoURL || identity.photoURL,
+      displayName: (typeof existing?.displayName === 'string' && existing.displayName) || identity.displayName,
+      photoURL: (typeof existing?.photoURL === 'string' && existing.photoURL) || identity.photoURL,
       role: identity.role,
       isAdmin: isAdminUser,
-      profile: existing || null,
+      profile: existing,
     });
   }));
 
@@ -815,7 +975,7 @@ async function startServer() {
       return;
     }
 
-    const catalog = await catalogProducts();
+    const catalog = await catalogProducts(state);
     const byId = new Map(catalog.map((p) => [p.id, p]));
     const resolvedItems: Array<{
       product: ProductItem;
@@ -1039,7 +1199,7 @@ async function startServer() {
 
     const commands = buildCommandsForOrderItems({
       order: order as unknown as OrderItem,
-      products: await catalogProducts(),
+      products: await catalogProducts(state),
     });
 
     const cleanOrder: Record<string, unknown> = {
@@ -1111,28 +1271,8 @@ async function startServer() {
   // ========================================================================
   app.get('/api/account/link-status', requireFirebaseAuth, asyncRoute(async (req, res) => {
     const identity = (req as AuthenticatedRequest).user!;
-    const state = await storePersistence.readState();
-    const account = (state.linked_accounts || []).find((a) => a.user_id === identity.uid) || null;
-    const nowMs = Date.now();
-    const activeEntry =
-      (state.auth_codes || []).find(
-        (c) =>
-          c.user_id === identity.uid &&
-          !c.used &&
-          new Date(c.expires_at).getTime() > nowMs
-      ) || null;
-
-    res.json({
-      linked: Boolean(account),
-      account,
-      activeCode: activeEntry
-        ? {
-            code: activeEntry.code,
-            expires_at: activeEntry.expires_at,
-            command: `/auth ${activeEntry.code}`,
-          }
-        : null,
-    });
+    const status = await storePersistence.getPlayerLinkStatus(identity.uid);
+    res.json(status);
   }));
 
   app.post('/api/account/link-code', requireFirebaseAuth, asyncRoute(async (req, res) => {
@@ -1142,38 +1282,27 @@ async function startServer() {
       return;
     }
     const body = (req.body || {}) as { minecraftUsername?: string };
-    const state = await storePersistence.readState();
-    const existingUser = state.users.find((u) => String(u.uid || '') === identity.uid);
-    const ignHint =
-      (typeof body.minecraftUsername === 'string' && body.minecraftUsername.trim()) ||
-      (typeof existingUser?.minecraftUsername === 'string' ? existingUser.minecraftUsername : '');
+    const ignHint = typeof body.minecraftUsername === 'string' ? body.minecraftUsername.trim() : '';
 
-    const issued = issueAuthCode({
-      authCodes: state.auth_codes || [],
+    const issued = await storePersistence.issueAuthCodeDirect({
       userId: identity.uid,
       minecraftUsername: ignHint,
     });
 
-    await storePersistence.writeState({
-      ...state,
-      auth_codes: issued.authCodes,
-    }, state);
-
-    res.status(200).json({
-      code: issued.record.code,
-      expires_at: issued.record.expires_at,
-      command: `/auth ${issued.record.code}`,
+    console.info('[StoreBridge /link-code ISSUED]', {
+      userId: identity.uid,
+      code: issued.code,
+      expiresAt: issued.expires_at,
+      ttlSeconds: issued.ttlSeconds,
+      databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
     });
+
+    res.status(200).json(issued);
   }));
 
   app.delete('/api/account/link', requireFirebaseAuth, asyncRoute(async (req, res) => {
     const identity = (req as AuthenticatedRequest).user!;
-    const state = await storePersistence.readState();
-    const nextLinks = (state.linked_accounts || []).filter((a) => a.user_id !== identity.uid);
-    await storePersistence.writeState({
-      ...state,
-      linked_accounts: nextLinks,
-    }, state);
+    await storePersistence.unlinkPlayerAccountDirect(identity.uid);
     res.json({ ok: true, linked: false });
   }));
 
@@ -1206,14 +1335,23 @@ async function startServer() {
           : existing?.minecraftUsername,
         photoURL: profile.photoURL ? String(profile.photoURL) : existing?.photoURL,
         // Never allow client requests to escalate role or un-suspend themselves
-        role: existing?.role === 'admin' ? 'admin' : 'user',
+        role:
+          identity.role === 'admin' || isNormalizedAdminRole(existing?.role)
+            ? 'admin'
+            : 'user',
         status: existing?.status === 'Suspended' ? 'Suspended' : 'Active',
         createdAt: existing?.createdAt || profile.createdAt || new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       },
       'uid'
     );
-    res.json({ ok: true, role: existing?.role === 'admin' ? 'admin' : 'user' });
+    res.json({
+      ok: true,
+      role:
+        identity.role === 'admin' || isNormalizedAdminRole(existing?.role)
+          ? 'admin'
+          : 'user',
+    });
   }));
 
   app.post('/api/tickets/sync', requireFirebaseAuth, asyncRoute(async (req, res) => {
@@ -1243,11 +1381,22 @@ async function startServer() {
   // eSewa (Nepal) ePay v2 Payment Gateway API (Server-Signed & Verified)
   // ========================================================================
   app.get('/api/payments/esewa/status', asyncRoute(async (_req, res) => {
-    const optionalEnv = getOptionalIntegrationEnvStatus();
-    if (!optionalEnv.esewaConfigured) {
+    const envValidation = validateEsewaEnv();
+    if (!envValidation.modeValid) {
       res.json({
         configured: false,
-        mode: normalizeEsewaMode(process.env.ESEWA_MODE),
+        mode: envValidation.mode,
+        modeValid: false,
+        source: 'env',
+      });
+      return;
+    }
+    const optionalEnv = getOptionalIntegrationEnvStatus();
+    if (!envValidation.configured && !optionalEnv.anyConfigured) {
+      res.json({
+        configured: false,
+        mode: envValidation.mode,
+        modeValid: true,
         source: 'env',
       });
       return;
@@ -1257,12 +1406,14 @@ async function startServer() {
       res.json({
         configured: Boolean(cfg.merchantCode && cfg.secretKey),
         mode: cfg.mode,
+        modeValid: true,
       });
     } catch (err) {
       if (isFirestoreNotFoundError(err)) {
         res.json({
-          configured: optionalEnv.esewaConfigured,
-          mode: normalizeEsewaMode(process.env.ESEWA_MODE),
+          configured: envValidation.configured,
+          mode: envValidation.mode,
+          modeValid: true,
           source: 'env-fallback',
         });
         return;
@@ -1278,10 +1429,18 @@ async function startServer() {
       return;
     }
 
+    const envValidation = validateEsewaEnv();
+    if (!envValidation.modeValid) {
+      res.status(503).json({
+        error: envValidation.error || 'eSewa mode configuration is invalid.',
+      });
+      return;
+    }
+
     const cfg = await secretsManager.getEsewaConfig();
     if (!cfg.merchantCode || !cfg.secretKey) {
       res.status(503).json({
-        error: 'Direct gateway checkout is not enabled. Use the existing eSewa QR / Proof checkout flow.',
+        error: 'Direct eSewa gateway checkout is not enabled. Use the existing eSewa QR / Proof checkout flow.',
       });
       return;
     }
@@ -1311,7 +1470,7 @@ async function startServer() {
       return;
     }
 
-    const products = await catalogProducts();
+    const products = await catalogProducts(state);
     const productById = new Map(products.map((p) => [p.id, p]));
     const nprRate = state.storeSettings?.nprPerInrRate || DEFAULT_RUNTIME_SETTINGS.nprPerInrRate;
 
@@ -1496,19 +1655,21 @@ async function startServer() {
       return;
     }
 
+    const envValidation = validateEsewaEnv();
     const cfg = await secretsManager.getEsewaConfig();
-    if (!cfg.merchantCode || !cfg.secretKey) {
+    if (!cfg.merchantCode || !cfg.secretKey || !envValidation.modeValid) {
       res.redirect(`/payment/esewa/failure?orderId=${encodeURIComponent(order.id)}&reason=config_missing`);
       return;
     }
 
-    // Step 1: Verify callback HMAC-SHA256 signature if provided
-    if (decoded.signature && decoded.signed_field_names) {
-      const sigOk = verifyEsewaCallbackSignature(decoded, cfg.secretKey);
-      if (!sigOk) {
-        res.redirect(`/payment/esewa/failure?orderId=${encodeURIComponent(order.id)}&reason=invalid_signature`);
-        return;
-      }
+    // Step 1: Require and verify callback HMAC-SHA256 signature
+    if (
+      !decoded.signature ||
+      !decoded.signed_field_names ||
+      !verifyEsewaCallbackSignature(decoded, cfg.secretKey)
+    ) {
+      res.redirect(`/payment/esewa/failure?orderId=${encodeURIComponent(order.id)}&reason=invalid_signature`);
+      return;
     }
 
     // Step 2: Authoritative server-side Status Check API verification
@@ -1727,63 +1888,81 @@ async function startServer() {
     res.status(200).json({ success: true });
   }));
 
-  app.post('/api/plugin/auth/verify', requireStoreBridgeAuth, asyncRoute(async (req, res) => {
-    const body = (req.body || {}) as { uuid?: unknown; player?: unknown; code?: unknown };
-    const state = await storePersistence.readState();
-    const result = verifyAuthCodeAndLink({
-      authCodes: state.auth_codes || [],
-      linkedAccounts: state.linked_accounts || [],
+  const handleStoreBridgeAuthVerify = asyncRoute(async (req, res) => {
+    const body = (req.body || {}) as {
+      uuid?: unknown;
+      player?: unknown;
+      username?: unknown;
+      code?: unknown;
+    };
+    const playerInput = body.player ?? body.username;
+
+    const result = await storePersistence.verifyAuthCodeDirect({
       uuid: body.uuid,
-      player: body.player,
+      player: playerInput,
       code: body.code,
     });
 
     if (!result.ok || !result.linkedAccount) {
-      res.status(result.status).json({ success: false, error: result.error || 'Invalid auth code.' });
+      console.warn('[StoreBridge /auth/verify FAILED]', {
+        endpoint: req.originalUrl,
+        reason: result.reason,
+        status: result.status,
+        error: result.error,
+        databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
+        ...result.debug,
+      });
+      res.status(result.status).json({
+        success: false,
+        ok: false,
+        reason: result.reason,
+        code: result.reason,
+        error: result.error || 'Invalid auth code.',
+      });
       return;
     }
 
     const linked = result.linkedAccount;
-    const nextUsers = state.users.map((u) =>
-      String(u.uid || '') === linked.user_id
-        ? {
-            ...u,
-            minecraftUsername: linked.minecraft_username,
-            updatedAt: linked.linked_at,
-          }
-        : u
-    );
-
-    await storePersistence.writeState({
-      ...state,
-      auth_codes: result.authCodes,
-      linked_accounts: result.linkedAccounts,
-      users: nextUsers,
-    }, state);
-
-    await storePersistence.pushNotification({
+    console.info('[StoreBridge /auth/verify OK]', {
+      endpoint: req.originalUrl,
+      player: linked.minecraft_username,
+      uuid: linked.minecraft_uuid,
       userId: linked.user_id,
-      title: 'Minecraft Account Linked!',
-      message: `Your website account is now linked to ${linked.minecraft_username}.`,
-      category: 'announcement',
-      linkUrl: '/dashboard',
+      databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
     });
 
-    await storePersistence.appendActivityLog({
-      actorEmail: 'storebridge-plugin',
-      action: 'ACCOUNT_LINKED',
-      target: linked.minecraft_username,
-      details: `Linked UUID ${linked.minecraft_uuid} to user ${linked.user_id}`,
-    });
+    void storePersistence
+      .pushNotification({
+        userId: linked.user_id,
+        title: 'Minecraft Account Linked!',
+        message: `Your website account is now linked to ${linked.minecraft_username}.`,
+        category: 'announcement',
+        linkUrl: '/dashboard',
+      })
+      .catch(() => undefined);
+
+    void storePersistence
+      .appendActivityLog({
+        actorEmail: 'storebridge-plugin',
+        action: 'ACCOUNT_LINKED',
+        target: linked.minecraft_username,
+        details: `Linked UUID ${linked.minecraft_uuid} to user ${linked.user_id}`,
+      })
+      .catch(() => undefined);
 
     res.status(200).json({
       success: true,
+      ok: true,
       id: linked.id,
       player: linked.minecraft_username,
       uuid: linked.minecraft_uuid,
       user_id: linked.user_id,
+      linked_at: linked.linked_at,
     });
-  }));
+  });
+
+  app.post('/api/plugin/auth/verify', requireStoreBridgeAuth, handleStoreBridgeAuthVerify);
+  app.post('/api/plugin/auth/claim', requireStoreBridgeAuth, handleStoreBridgeAuthVerify);
 
   // PaperMC 1.21.6 Companion Plugin API (/api/plugin/*)
   app.post('/api/plugin/heartbeat', requirePluginAuth, asyncRoute(async (req, res) => {
@@ -2048,14 +2227,14 @@ async function startServer() {
         delete item.deliveryCommands;
       }
     }
-    await storePersistence.upsertCollectionItem('products', item, 'id', true);
+    const verifiedItem = await storePersistence.upsertCollectionItem('products', item, 'id', true);
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'PRODUCT_SAVED',
       target: String(item.name || req.params.id),
       details: `Saved product (${req.params.id})`,
     });
-    res.json({ ok: true, item });
+    res.json({ ok: true, item: verifiedItem || item });
   }));
 
   app.delete('/api/admin/products/:id', requireAdmin, asyncRoute(async (req, res) => {
@@ -2074,14 +2253,14 @@ async function startServer() {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    await storePersistence.upsertCollectionItem('categories', item, 'id');
+    const verifiedItem = await storePersistence.upsertCollectionItem('categories', item, 'id');
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'CATEGORY_SAVED',
       target: String(item.name || req.params.id),
       details: `Saved category (${req.params.id})`,
     });
-    res.json({ ok: true, item });
+    res.json({ ok: true, item: verifiedItem || item });
   }));
 
   app.delete('/api/admin/categories/:id', requireAdmin, asyncRoute(async (req, res) => {
@@ -2243,34 +2422,45 @@ async function startServer() {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    await storePersistence.upsertCollectionItem('paymentMethods', item, 'id');
+    const verifiedItem = await storePersistence.upsertCollectionItem('paymentMethods', item, 'id');
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'PAYMENT_METHOD_UPDATED',
       target: String(item.name || req.params.id),
       details: `Updated gateway (${Boolean(item.enabled) ? 'enabled' : 'disabled'})`,
     });
-    res.json({ ok: true, item });
+    res.json({ ok: true, item: verifiedItem || item });
   }));
 
   app.put('/api/admin/site-config', requireAdmin, asyncRoute(async (req, res) => {
-    const state = await storePersistence.readState();
-    state.siteConfig = { ...(req.body as Record<string, unknown>), updatedAt: new Date().toISOString() };
-    await storePersistence.writeState(state);
+    const incoming = (req.body || {}) as Record<string, unknown>;
+    const payload = { ...incoming, updatedAt: new Date().toISOString() };
+    const verifiedSiteConfig = await storePersistence.saveSingletonWithReadBack(
+      'siteConfig',
+      'main',
+      payload,
+      true
+    );
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'SERVER_SETTINGS_SAVED',
       target: 'Server Settings',
-      details: `Updated server IP ${String(state.siteConfig.serverIp || '')}`,
+      details: `Updated server IP ${String(verifiedSiteConfig.serverIp || '')}`,
     });
-    res.json({ ok: true, siteConfig: state.siteConfig });
+    res.json({ ok: true, siteConfig: verifiedSiteConfig });
   }));
 
   app.put('/api/admin/store-settings', requireAdmin, asyncRoute(async (req, res) => {
     const body = req.body as Partial<StoreRuntimeSettings>;
-    const state = await storePersistence.readState();
-    const current = state.storeSettings || DEFAULT_RUNTIME_SETTINGS;
-    const next: StoreRuntimeSettings = {
+    const existingDoc = (await storePersistence.readSingletonDoc(
+      'storeSettings',
+      'main'
+    )) as Partial<StoreRuntimeSettings> | null;
+    const current: StoreRuntimeSettings = {
+      ...DEFAULT_RUNTIME_SETTINGS,
+      ...(existingDoc || {}),
+    };
+    const next: StoreRuntimeSettings & { updatedAt: string } = {
       nprPerInrRate:
         typeof body.nprPerInrRate === 'number' && body.nprPerInrRate > 0.1
           ? Math.round(body.nprPerInrRate * 100) / 100
@@ -2293,15 +2483,21 @@ async function startServer() {
         body.autoQueueOnApprove !== undefined
           ? Boolean(body.autoQueueOnApprove)
           : current.autoQueueOnApprove,
+      updatedAt: new Date().toISOString(),
     };
-    await storePersistence.writeState({ ...state, storeSettings: next }, state);
+    const verifiedSettings = await storePersistence.saveSingletonWithReadBack(
+      'storeSettings',
+      'main',
+      next as unknown as Record<string, unknown>,
+      true
+    );
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STORE_SETTINGS_UPDATED',
       target: 'Runtime Settings',
       details: `NPR Rate: ${next.nprPerInrRate}, Maintenance: ${next.maintenanceMode ? 'ON' : 'OFF'}`,
     });
-    res.json({ ok: true, storeSettings: next });
+    res.json({ ok: true, storeSettings: verifiedSettings });
   }));
 
   app.patch('/api/admin/orders/:id', requireAdmin, asyncRoute(async (req, res) => {
@@ -2341,7 +2537,7 @@ async function startServer() {
       if (state.storeSettings?.autoQueueOnApprove ?? true) {
         const queued = enqueueDeliveriesForOrder({
           order: updatedOrder as unknown as OrderItem,
-          products: await catalogProducts(),
+          products: await catalogProducts(state),
           existingJobs: nextJobs,
           existingLogs: nextLogs,
         });
@@ -2367,7 +2563,7 @@ async function startServer() {
               ? normalizeStoreBridgeCommandList(updatedOrder.commands)
               : buildCommandsForOrderItems({
                   order: updatedOrder as unknown as OrderItem,
-                  products: await catalogProducts(),
+                  products: await catalogProducts(state),
                 });
           const sbResult = enqueueStoreBridgeOrder({
             orders: nextStoreBridgeOrders,
@@ -2474,7 +2670,7 @@ async function startServer() {
     let nextStoreBridgeOrders = state.storebridge_orders || [];
     const queued = enqueueDeliveriesForOrder({
       order: updatedOrder as unknown as OrderItem,
-      products: await catalogProducts(),
+      products: await catalogProducts(state),
       existingJobs: nextJobs,
       existingLogs: nextLogs,
     });
@@ -2493,7 +2689,7 @@ async function startServer() {
           ? normalizeStoreBridgeCommandList(updatedOrder.commands)
           : buildCommandsForOrderItems({
               order: updatedOrder as unknown as OrderItem,
-              products: await catalogProducts(),
+              products: await catalogProducts(state),
             });
       nextStoreBridgeOrders = enqueueStoreBridgeOrder({
         orders: nextStoreBridgeOrders,
@@ -2617,7 +2813,7 @@ async function startServer() {
     }
     const enqueued = enqueueDeliveriesForOrder({
       order,
-      products: await catalogProducts(),
+      products: await catalogProducts(state),
       existingJobs: state.deliveryJobs || [],
       existingLogs: state.deliveryLogs || [],
     });
@@ -2881,7 +3077,8 @@ async function startServer() {
       return;
     }
 
-    const products = await catalogProducts();
+    const state = await storePersistence.readState();
+    const products = await catalogProducts(state);
     const selectedProd = body.productId
       ? products.find((p) => p.id === body.productId)
       : undefined;
@@ -2900,7 +3097,6 @@ async function startServer() {
       return;
     }
 
-    const state = await storePersistence.readState();
     const orderId = `ord_test_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
     const result = enqueueStoreBridgeOrder({
       orders: state.storebridge_orders || [],
@@ -2971,7 +3167,12 @@ async function startServer() {
     };
     const merchantCode = typeof body.merchantCode === 'string' ? body.merchantCode.trim() : undefined;
     const secretKey = typeof body.secretKey === 'string' ? body.secretKey.trim() : undefined;
-    const mode = body.mode !== undefined ? normalizeEsewaMode(body.mode) : undefined;
+    const rawMode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : undefined;
+    if (rawMode !== undefined && rawMode !== '' && rawMode !== 'sandbox' && rawMode !== 'production') {
+      res.status(400).json({ error: 'Invalid eSewa mode. Expected "sandbox" or "production".' });
+      return;
+    }
+    const mode = rawMode ? normalizeEsewaMode(rawMode) : undefined;
 
     if (merchantCode !== undefined && merchantCode && !/^[a-zA-Z0-9_-]{2,80}$/.test(merchantCode)) {
       res.status(400).json({ error: 'Invalid eSewa merchant code format.' });
@@ -3061,14 +3262,14 @@ async function startServer() {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    await storePersistence.upsertCollectionItem('staff', item, 'id');
+    const verifiedItem = await storePersistence.upsertCollectionItem('staff', item, 'id');
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'STAFF_SAVED',
       target: String(item.name || req.params.id),
       details: `Saved staff profile (${String(item.role || '')})`,
     });
-    res.json({ ok: true, item });
+    res.json({ ok: true, item: verifiedItem || item });
   }));
 
   app.delete('/api/admin/staff/:id', requireAdmin, asyncRoute(async (req, res) => {
@@ -3087,14 +3288,14 @@ async function startServer() {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    await storePersistence.upsertCollectionItem('wikiArticles', item, 'id');
+    const verifiedItem = await storePersistence.upsertCollectionItem('wikiArticles', item, 'id');
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'WIKI_SAVED',
       target: String(item.title || req.params.id),
       details: `Saved wiki guide (${req.params.id})`,
     });
-    res.json({ ok: true, item });
+    res.json({ ok: true, item: verifiedItem || item });
   }));
 
   app.delete('/api/admin/wiki/:id', requireAdmin, asyncRoute(async (req, res) => {
@@ -3113,14 +3314,14 @@ async function startServer() {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
     };
-    await storePersistence.upsertCollectionItem('rules', item, 'id');
+    const verifiedItem = await storePersistence.upsertCollectionItem('rules', item, 'id');
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'RULE_SAVED',
       target: String(item.title || req.params.id),
       details: `Saved server rule (${req.params.id})`,
     });
-    res.json({ ok: true, item });
+    res.json({ ok: true, item: verifiedItem || item });
   }));
 
   app.delete('/api/admin/rules/:id', requireAdmin, asyncRoute(async (req, res) => {
@@ -3173,24 +3374,62 @@ async function startServer() {
   app.post('/api/admin/seed-defaults', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const state = await storePersistence.readState();
-    await storePersistence.writeState({
-      ...state,
-      siteConfig: (body.siteConfig as Record<string, unknown>) || state.siteConfig,
-      categories: Array.isArray(body.categories) ? body.categories : state.categories,
-      products: Array.isArray(body.products) ? body.products : state.products,
-      paymentMethods: Array.isArray(body.paymentMethods) ? body.paymentMethods : state.paymentMethods,
-      staff: Array.isArray(body.staff) ? body.staff : state.staff,
-      wikiArticles: Array.isArray(body.wikiArticles) ? body.wikiArticles : state.wikiArticles,
-      rules: Array.isArray(body.rules) ? body.rules : state.rules,
-    }, state);
+    const seeded: string[] = [];
+    const skippedExisting: string[] = [];
+    const nextState: PersistedStoreState = { ...state };
+
+    if (!state.siteConfig && body.siteConfig && typeof body.siteConfig === 'object') {
+      nextState.siteConfig = {
+        ...(body.siteConfig as Record<string, unknown>),
+        updatedAt: new Date().toISOString(),
+      };
+      seeded.push('siteConfig/main');
+    } else if (state.siteConfig) {
+      skippedExisting.push('siteConfig/main');
+    }
+
+    const colKeys = [
+      'categories',
+      'products',
+      'paymentMethods',
+      'staff',
+      'wikiArticles',
+      'rules',
+    ] as const;
+    for (const key of colKeys) {
+      const existingList = state[key];
+      const incoming = body[key];
+      if ((!existingList || existingList.length === 0) && Array.isArray(incoming) && incoming.length > 0) {
+        nextState[key] = incoming;
+        seeded.push(key);
+      } else if (existingList && existingList.length > 0) {
+        skippedExisting.push(key);
+      }
+    }
+
+    if (seeded.length > 0) {
+      await storePersistence.writeState(nextState, state);
+    }
+
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'DEFAULTS_SYNCED',
       target: 'Catalog & Content',
-      details: 'Synchronized default VOLEXMC store catalog and rules',
+      details:
+        seeded.length > 0
+          ? `Seeded missing Firestore data: ${seeded.join(', ')}; preserved: ${skippedExisting.join(', ') || 'none'}`
+          : 'No missing data to seed; preserved all existing Firestore documents',
     });
-    res.json({ ok: true });
+    res.json({ ok: true, seeded, skippedExisting });
   }));
+
+  // Explicit JSON 404 handler for unmatched /api/* routes so callers never get SPA HTML 200
+  app.use('/api', (req, res) => {
+    res.status(404).json({
+      error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+      code: 'API_NOT_FOUND',
+    });
+  });
 
   // Express error middleware: returns clean JSON 503 for Firestore errors
   // without silently overwriting or falling back to default data.

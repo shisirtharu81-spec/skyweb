@@ -13,6 +13,7 @@ import { Footer } from './components/Footer';
 import { CartDrawer } from './components/CartDrawer';
 import { ProductDetailModal } from './components/ProductDetailModal';
 import { PurchaseModal } from './components/PurchaseModal';
+import { PlayerAvatar3D } from './components/PlayerAvatar3D';
 
 import { HomePage } from './pages/HomePage';
 import { StorePage } from './pages/StorePage';
@@ -25,6 +26,7 @@ import { AuthPage } from './pages/AuthPages';
 import { DashboardPage, OrderHistoryPage } from './pages/AccountPages';
 import { AdminLoginPage } from './pages/AdminLoginPage';
 import { AdminDashboard } from './pages/AdminDashboard';
+import { EsewaResultPage } from './pages/EsewaResultPage';
 
 import {
   AdminLoginRoute,
@@ -108,18 +110,46 @@ function AnimatedRouteShell() {
             </AdminRoute>
           }
         />
+
+        {/* eSewa payment result pages */}
+        <Route
+          path="/payment/esewa/success"
+          element={<EsewaResultPage outcome="success" />}
+        />
+        <Route
+          path="/payment/esewa/failure"
+          element={<EsewaResultPage outcome="failure" />}
+        />
       </Routes>
     </motion.div>
   );
 }
 
 function ThemedAppShell() {
-  const { publishedWebsite, storeError, retryStoreLoad } = useStore();
+  const {
+    publishedWebsite,
+    storeError,
+    retryStoreLoad,
+    isCartOpen,
+    selectedProduct,
+    checkoutItems,
+  } = useStore();
   const location = useLocation();
 
   const isAdminPanelRoute =
     location.pathname.startsWith('/admin') &&
     location.pathname !== '/admin/login';
+
+  const isOverlayOpen =
+    isCartOpen || Boolean(selectedProduct) || checkoutItems.length > 0;
+
+  const showFloatingAvatar =
+    !isAdminPanelRoute &&
+    !location.pathname.startsWith('/admin') &&
+    location.pathname !== '/dashboard' &&
+    location.pathname !== '/login' &&
+    location.pathname !== '/register' &&
+    !isOverlayOpen;
 
   const theme = publishedWebsite.theme;
 
@@ -199,6 +229,7 @@ function ThemedAppShell() {
         {!isAdminPanelRoute && <Footer />}
       </div>
 
+      {showFloatingAvatar && <PlayerAvatar3D variant="compact" />}
       <CartDrawer />
       <ProductDetailModal />
       <PurchaseModal />
