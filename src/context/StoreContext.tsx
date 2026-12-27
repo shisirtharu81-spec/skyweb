@@ -1,11 +1,21 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  getCurrentAccessToken,
-  isEmbeddedInIframe,
-  mapSupabaseUser,
-  supabase,
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  updateProfile,
+} from 'firebase/auth';
+import {
+  apiFetch as firebaseApiFetch,
+  firebaseAuth,
+  formatApiError,
+  getCurrentIdToken,
+  googleProvider,
+  mapFirebaseUser,
   type AuthUser,
-} from '../lib/supabase';
+} from '../lib/firebase';
 import type {
   AdminActivityLog,
   AdminAuthStatus,
@@ -122,7 +132,7 @@ interface StoreContextValue {
   logout: () => Promise<void>;
   updateMinecraftUsername: (username: string) => Promise<void>;
 
-  // Server-side Admin Session Auth (/admin/login -> /admin)
+  // Admin Auth Helpers (backed by Firebase Auth + Firestore users/{uid}.role)
   adminAuthChecked: boolean;
   adminAuthStatus: AdminAuthStatus | null;
   serverAdmin: AdminSessionUser | null;
@@ -137,6 +147,7 @@ interface StoreContextValue {
     currentPassword: string;
     newPassword: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  apiFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   playerFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
   adminFetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
@@ -317,12 +328,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [hasServerSupabaseAdmin, setHasServerSupabaseAdmin] = useState(false);
+  const [hasServerAdminRole, setHasServerAdminRole] = useState(false);
   const [adminRoleChecked, setAdminRoleChecked] = useState(false);
-
-  const adminSessionTokenRef = useRef<string | null>(null);
   const [adminAuthChecked, setAdminAuthChecked] = useState(false);
-  const [adminAuthStatus, setAdminAuthStatus] = useState<AdminAuthStatus | null>(null);
 
   const [storeLoading, setStoreLoading] = useState(true);
   const [storeError, setStoreError] = useState<string | null>(null);
@@ -387,10 +395,25 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [checkoutItems, setCheckoutItems] = useState<CartItem[]>([]);
   const [isCartCheckout, setIsCartCheckout] = useState(false);
 
-  const rawServerAdmin = adminAuthStatus?.authenticated ? adminAuthStatus.admin : null;
-  // Never allow a signed-in normal USER to inherit a stale server admin session cookie
-  const serverAdmin = user && (!adminRoleChecked || !hasServerSupabaseAdmin) ? null : rawServerAdmin;
-  const isAdmin = Boolean(serverAdmin || hasServerSupabaseAdmin);
+  const isAdmin = Boolean(user && hasServerAdminRole);
+  const serverAdmin: AdminSessionUser | null = isAdmin && user
+    ? {
+        id: user.uid,
+        email: user.email || '',
+        username: user.displayName || (user.email ? user.email.split('@')[0] : 'admin'),
+        role: 'admin',
+        mustChangePassword: false,
+      }
+    : null;
+  const adminAuthStatus: AdminAuthStatus = useMemo(
+    () => ({
+      configured: true,
+      setupRequired: false,
+      authenticated: isAdmin,
+      admin: serverAdmin,
+    }),
+    [isAdmin, serverAdmin]
+  );
   const userRole: 'ADMIN' | 'USER' | null = isAdmin ? 'ADMIN' : user ? 'USER' : null;
 
   const setCurrency = useCallback((next: CurrencyCode) => {
@@ -427,83 +450,72 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [wishlistIds, user]);
 
-  const playerFetch = useCallback(
-    async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
-      const headers = new Headers(init.headers);
-      if (!headers.has('Authorization')) {
-        const accessToken = await getCurrentAccessToken();
-        if (accessToken) {
-          headers.set('Authorization', `Bearer ${accessToken}`);
-        }
-      }
-      return fetch(input, {
-        ...init,
-        headers,
-        credentials: 'include',
-      });
-    },
+  const apiFetch = useCallback(
+    (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> =>
+      firebaseApiFetch(input, init),
     []
   );
 
-  const adminFetch = useCallback(
-    async (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
-      const headers = new Headers(init.headers);
-      const token = adminSessionTokenRef.current;
-      if (token && !headers.has('Authorization')) {
-        headers.set('Authorization', `Bearer ${token}`);
-      } else if (!headers.has('Authorization')) {
-        const accessToken = await getCurrentAccessToken();
-        if (accessToken) {
-          headers.set('Authorization', `Bearer ${accessToken}`);
-        }
-      }
-      const res = await fetch(input, {
-        ...init,
-        headers,
-        credentials: 'include',
-      });
-      if (res.status === 401) {
-        adminSessionTokenRef.current = null;
-        wipeLegacyStoredAdminToken();
-        setAdminAuthStatus((prev) =>
-          prev
-            ? { ...prev, authenticated: false, admin: null }
-            : { configured: true, setupRequired: false, authenticated: false, admin: null }
-        );
-      }
-      return res;
-    },
-    []
-  );
+  const playerFetch = apiFetch;
+  const adminFetch = apiFetch;
 
   const refreshAdminAuth = useCallback(async (): Promise<AdminAuthStatus | null> => {
     try {
-      const res = await adminFetch('/api/admin/auth/status');
-      if (!res.ok) return null;
-      const data = (await res.json()) as AdminAuthStatus;
-      if (!data.authenticated) {
-        adminSessionTokenRef.current = null;
-        wipeLegacyStoredAdminToken();
+      const idToken = await getCurrentIdToken();
+      if (!idToken) {
+        setHasServerAdminRole(false);
+        return {
+          configured: true,
+          setupRequired: false,
+          authenticated: false,
+          admin: null,
+        };
       }
-      setAdminAuthStatus(data);
-      return data;
+      const res = await firebaseApiFetch('/api/auth/me');
+      if (!res.ok) {
+        setHasServerAdminRole(false);
+        return null;
+      }
+      const data = (await res.json()) as {
+        uid?: string;
+        email?: string | null;
+        displayName?: string;
+        role?: string;
+        isAdmin?: boolean;
+      };
+      const verifiedAdmin = Boolean(data.isAdmin || data.role === 'admin');
+      setHasServerAdminRole(verifiedAdmin);
+      return {
+        configured: true,
+        setupRequired: false,
+        authenticated: verifiedAdmin,
+        admin: verifiedAdmin
+          ? {
+              id: data.uid || '',
+              email: data.email || '',
+              username: data.displayName || (data.email ? data.email.split('@')[0] : 'admin'),
+              role: 'admin',
+              mustChangePassword: false,
+            }
+          : null,
+      };
     } catch {
       return null;
     } finally {
       setAdminAuthChecked(true);
     }
-  }, [adminFetch]);
+  }, []);
 
   const hydratePublicOverrides = useCallback(async () => {
     setStoreLoading(true);
     try {
       const res = await fetch('/api/store/public');
       if (!res.ok) {
-        const errPayload = (await res.json().catch(() => ({}))) as { error?: string };
-        setStoreError(
-          errPayload.error ||
-            'Unable to load live store data from Firestore. No defaults were written.'
+        const errMsg = await formatApiError(
+          res,
+          `Failed to load store data (HTTP ${res.status}).`
         );
+        setStoreError(errMsg);
         return;
       }
       const data = (await res.json()) as {
@@ -714,9 +726,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     wipeLegacyStoredAdminToken();
-    void refreshAdminAuth();
     void hydratePublicOverrides();
-  }, [refreshAdminAuth, hydratePublicOverrides]);
+  }, [hydratePublicOverrides]);
 
   useEffect(() => {
     void hydrateServerAdminOverview();
@@ -726,28 +737,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     void hydratePlayerState();
   }, [hydratePlayerState]);
 
-  // Supabase Auth session management & server-side role verification
+  // Firebase Auth session management & server-side Firestore role verification
   useEffect(() => {
-    const client = supabase;
-    if (!client) {
+    const auth = firebaseAuth;
+    if (!auth) {
       setUser(null);
       setUserProfile(null);
-      setHasServerSupabaseAdmin(false);
+      setHasServerAdminRole(false);
       setAdminRoleChecked(true);
+      setAdminAuthChecked(true);
       setAuthReady(true);
       return;
     }
 
     let cancelled = false;
 
-    const verifyAndSyncSession = async (nextUser: AuthUser | null, accessToken: string | null) => {
+    const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (cancelled) return;
+      const nextUser = mapFirebaseUser(fbUser);
       setAdminRoleChecked(false);
       setUser(nextUser);
 
-      if (!nextUser || !accessToken) {
+      if (!fbUser || !nextUser) {
         setUserProfile(null);
-        setHasServerSupabaseAdmin(false);
+        setHasServerAdminRole(false);
         setServerOrders([]);
         setServerTickets([]);
         setServerRefunds([]);
@@ -755,32 +768,34 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         setOrderSyncOverrides({});
         setPlayerServerStats(null);
         setAdminRoleChecked(true);
+        setAdminAuthChecked(true);
         setAuthReady(true);
         return;
       }
 
-      const authHeaders: Record<string, string> = {
-        Authorization: `Bearer ${accessToken}`,
-        'Content-Type': 'application/json',
-      };
-
-      let isVerifiedAdmin = false;
       try {
-        const meRes = await fetch('/api/auth/me', {
-          headers: authHeaders,
-          credentials: 'include',
-        });
+        const idToken = await fbUser.getIdToken();
         if (cancelled) return;
+
+        const authHeaders: Record<string, string> = {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        };
+
+        const meRes = await fetch('/api/auth/me', { headers: authHeaders });
+        if (cancelled) return;
+
+        let isVerifiedAdmin = false;
         if (meRes.ok) {
           const meData = (await meRes.json()) as {
             isAdmin?: boolean;
-            role?: 'ADMIN' | 'USER';
+            role?: string;
             displayName?: string;
             photoURL?: string;
             profile?: UserProfile | null;
           };
-          isVerifiedAdmin = Boolean(meData.isAdmin);
-          setHasServerSupabaseAdmin(isVerifiedAdmin);
+          isVerifiedAdmin = Boolean(meData.isAdmin || meData.role === 'admin');
+          setHasServerAdminRole(isVerifiedAdmin);
           if (meData.profile) {
             setUserProfile(meData.profile);
           } else {
@@ -797,28 +812,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             });
           }
         } else {
-          setHasServerSupabaseAdmin(false);
-        }
-
-        // Never let a signed-in normal USER inherit a stale server admin session cookie
-        if (!isVerifiedAdmin) {
-          adminSessionTokenRef.current = null;
-          wipeLegacyStoredAdminToken();
-          setAdminAuthStatus((prev) =>
-            prev
-              ? { ...prev, authenticated: false, admin: null }
-              : { configured: true, setupRequired: false, authenticated: false, admin: null }
+          const errMsg = await formatApiError(
+            meRes,
+            `Failed to verify session role (HTTP ${meRes.status}).`
           );
-          void fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'include' }).catch(
-            () => undefined
-          );
+          console.warn('Firebase session role check error:', errMsg);
+          setHasServerAdminRole(false);
+          setStoreError((prev) => prev || errMsg);
         }
 
         if (nextUser.email) {
           void fetch('/api/users/sync', {
             method: 'POST',
             headers: authHeaders,
-            credentials: 'include',
             body: JSON.stringify({
               uid: nextUser.uid,
               email: nextUser.email,
@@ -828,42 +834,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           }).catch(() => undefined);
         }
       } catch (err) {
-        console.warn('Supabase session verification warning:', err);
-        setHasServerSupabaseAdmin(false);
+        console.warn('Firebase session verification error:', err);
+        setHasServerAdminRole(false);
       } finally {
         if (!cancelled) {
           setAdminRoleChecked(true);
+          setAdminAuthChecked(true);
           setAuthReady(true);
         }
       }
-    };
-
-    client.auth
-      .getSession()
-      .then(({ data }) => {
-        if (cancelled) return;
-        const session = data.session;
-        void verifyAndSyncSession(mapSupabaseUser(session?.user), session?.access_token ?? null);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setAdminRoleChecked(true);
-        setAuthReady(true);
-      });
-
-    const { data: authListener } = client.auth.onAuthStateChange((_event, session) => {
-      if (cancelled) return;
-      const mapped = mapSupabaseUser(session?.user);
-      const token = session?.access_token ?? null;
-      // Defer async verification outside the Supabase auth lock
-      setTimeout(() => {
-        void verifyAndSyncSession(mapped, token);
-      }, 0);
     });
 
     return () => {
       cancelled = true;
-      authListener.subscription.unsubscribe();
+      unsubscribe();
     };
   }, []);
 
@@ -926,163 +910,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [refreshServerStatus]);
 
   const signInWithGoogle = useCallback(async () => {
-    const client = supabase;
-    if (!client) {
+    const auth = firebaseAuth;
+    if (!auth) {
       throw new Error(
-        'Supabase authentication is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Settings → Secrets.'
+        'Firebase authentication is not configured. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID.'
       );
     }
-    const redirectTo = `${window.location.origin}/auth/callback`;
-    const { data, error } = await client.auth.signInWithOAuth({
-      provider: 'google',
-      options: {
-        redirectTo,
-        skipBrowserRedirect: true,
-        queryParams: {
-          prompt: 'select_account',
-        },
-      },
-    });
-    if (error) {
-      throw new Error(error.message || 'Unable to start Google sign-in.');
-    }
-    if (!data?.url) {
-      throw new Error('Supabase did not return a Google OAuth URL.');
-    }
-
-    // Inside an iframe (such as AI Studio preview), Google blocks framing via X-Frame-Options.
-    // Open the OAuth flow in a popup window and receive the PKCE code on our same-origin callback page.
-    if (isEmbeddedInIframe()) {
-      const popup = window.open(
-        data.url,
-        'volexmc_supabase_oauth',
-        'width=520,height=680,menubar=no,toolbar=no,status=no'
-      );
-      if (!popup) {
-        throw new Error(
-          'Popup was blocked by your browser. Please allow popups for this site and try again.'
-        );
-      }
-
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        let closeGraceTimer: ReturnType<typeof setTimeout> | null = null;
-
-        const cleanup = () => {
-          window.removeEventListener('message', handleMessage);
-          clearInterval(pollTimer);
-          clearTimeout(timeoutTimer);
-          if (closeGraceTimer) clearTimeout(closeGraceTimer);
-        };
-
-        const finishOk = () => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          resolve();
-        };
-
-        const finishErr = (err: Error) => {
-          if (settled) return;
-          settled = true;
-          cleanup();
-          reject(err);
-        };
-
-        const handleMessage = (event: MessageEvent) => {
-          if (event.origin !== window.location.origin) return;
-          const payload = event.data as
-            | {
-                type?: string;
-                code?: string;
-                accessToken?: string;
-                refreshToken?: string;
-                error?: string;
-              }
-            | null
-            | undefined;
-          if (!payload || typeof payload !== 'object') return;
-
-          if (payload.type === 'SUPABASE_OAUTH_ERROR') {
-            finishErr(new Error(payload.error || 'Google sign-in failed.'));
-            return;
-          }
-
-          if (payload.type === 'SUPABASE_OAUTH_CALLBACK') {
-            if (payload.code) {
-              client.auth
-                .exchangeCodeForSession(payload.code)
-                .then(({ error: exchangeErr }) => {
-                  if (exchangeErr) {
-                    finishErr(new Error(exchangeErr.message || 'OAuth code exchange failed.'));
-                  } else {
-                    finishOk();
-                  }
-                })
-                .catch((err) =>
-                  finishErr(err instanceof Error ? err : new Error('OAuth code exchange failed.'))
-                );
-            } else if (payload.accessToken && payload.refreshToken) {
-              client.auth
-                .setSession({
-                  access_token: payload.accessToken,
-                  refresh_token: payload.refreshToken,
-                })
-                .then(({ error: sessErr }) => {
-                  if (sessErr) {
-                    finishErr(new Error(sessErr.message || 'Unable to establish session.'));
-                  } else {
-                    finishOk();
-                  }
-                })
-                .catch((err) =>
-                  finishErr(err instanceof Error ? err : new Error('Unable to establish session.'))
-                );
-            } else {
-              finishErr(new Error('No authorization code returned from Google OAuth.'));
-            }
-          }
-        };
-
-        window.addEventListener('message', handleMessage);
-
-        const pollTimer = setInterval(() => {
-          if (popup.closed && !closeGraceTimer) {
-            closeGraceTimer = setTimeout(() => {
-              finishErr(new Error('Google sign-in window was closed before completing.'));
-            }, 400);
-          }
-        }, 500);
-
-        const timeoutTimer = setTimeout(() => {
-          try {
-            popup.close();
-          } catch {
-            // ignore cross-origin close error
-          }
-          finishErr(new Error('Google sign-in timed out. Please try again.'));
-        }, 180_000);
-      });
-      return;
-    }
-
-    window.location.assign(data.url);
+    await signInWithPopup(auth, googleProvider);
   }, []);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
-    const client = supabase;
-    if (!client) {
+    const auth = firebaseAuth;
+    if (!auth) {
       throw new Error(
-        'Supabase authentication is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Settings → Secrets.'
+        'Firebase authentication is not configured. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID.'
       );
     }
-    const { error } = await client.auth.signInWithPassword({
-      email: email.trim(),
-      password,
-    });
-    if (error) {
-      throw new Error(error.message || 'Invalid email or password.');
-    }
+    await signInWithEmailAndPassword(auth, email.trim(), password);
   }, []);
 
   const registerWithEmail = useCallback(
@@ -1091,51 +935,37 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       password: string,
       displayName?: string
     ): Promise<{ needsEmailConfirmation: boolean }> => {
-      const client = supabase;
-      if (!client) {
+      const auth = firebaseAuth;
+      if (!auth) {
         throw new Error(
-          'Supabase authentication is not configured. Set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in Settings → Secrets.'
+          'Firebase authentication is not configured. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID.'
         );
       }
-      const { data, error } = await client.auth.signUp({
-        email: email.trim(),
-        password,
-        options: {
-          emailRedirectTo: `${window.location.origin}/auth/callback`,
-          data: displayName?.trim() ? { full_name: displayName.trim() } : undefined,
-        },
-      });
-      if (error) {
-        throw new Error(error.message || 'Unable to create account.');
+      const credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
+      if (displayName?.trim()) {
+        await updateProfile(credential.user, { displayName: displayName.trim() }).catch(
+          () => undefined
+        );
       }
-      return { needsEmailConfirmation: !data.session };
+      return { needsEmailConfirmation: false };
     },
     []
   );
 
   const logout = useCallback(async () => {
-    if (supabase) {
-      await supabase.auth.signOut().catch(() => undefined);
+    if (firebaseAuth) {
+      await signOut(firebaseAuth).catch(() => undefined);
     }
-    adminSessionTokenRef.current = null;
     wipeLegacyStoredAdminToken();
     setUser(null);
     setUserProfile(null);
-    setHasServerSupabaseAdmin(false);
+    setHasServerAdminRole(false);
     setServerOrders([]);
     setServerTickets([]);
     setServerRefunds([]);
     setServerNotifications([]);
     setOrderSyncOverrides({});
     setPlayerServerStats(null);
-    try {
-      await fetch('/api/admin/auth/logout', { method: 'POST', credentials: 'include' });
-    } catch {
-      // ignore
-    }
-    setAdminAuthStatus((prev) =>
-      prev ? { ...prev, authenticated: false, admin: null } : null
-    );
   }, []);
 
   const loginAdmin = useCallback(
@@ -1144,91 +974,79 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       password: string;
       rememberMe?: boolean;
     }): Promise<{ ok: boolean; error?: string; setupRequired?: boolean }> => {
-      if (user && !hasServerSupabaseAdmin) {
+      const auth = firebaseAuth;
+      if (!auth) {
         return {
           ok: false,
-          error: 'Sign out of your player account before signing in as administrator.',
+          error:
+            'Firebase authentication is not configured. Set VITE_FIREBASE_API_KEY, VITE_FIREBASE_AUTH_DOMAIN, and VITE_FIREBASE_PROJECT_ID.',
         };
       }
-      const res = await fetch('/api/admin/auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'include',
-        body: JSON.stringify(params),
-      });
-      const data = (await res.json()) as {
-        authenticated?: boolean;
-        admin?: AdminSessionUser;
-        sessionToken?: string;
-        error?: string;
-        setupRequired?: boolean;
-      };
-      if (!res.ok || !data.authenticated) {
-        adminSessionTokenRef.current = null;
-        wipeLegacyStoredAdminToken();
+      const email = params.identifier.trim();
+      if (!email || !params.password) {
+        return { ok: false, error: 'Enter both your admin email and password.' };
+      }
+
+      try {
+        const cred = await signInWithEmailAndPassword(auth, email, params.password);
+        const idToken = await cred.user.getIdToken(true);
+        const meRes = await fetch('/api/auth/me', {
+          headers: {
+            Authorization: `Bearer ${idToken}`,
+          },
+        });
+
+        if (!meRes.ok) {
+          const errMsg = await formatApiError(
+            meRes,
+            `Failed to verify admin role (HTTP ${meRes.status}).`
+          );
+          await signOut(auth).catch(() => undefined);
+          setHasServerAdminRole(false);
+          return { ok: false, error: errMsg };
+        }
+
+        const data = (await meRes.json()) as { isAdmin?: boolean; role?: string };
+        const verifiedAdmin = Boolean(data.isAdmin || data.role === 'admin');
+        if (!verifiedAdmin) {
+          await signOut(auth).catch(() => undefined);
+          setHasServerAdminRole(false);
+          return {
+            ok: false,
+            error:
+              'This Firebase account does not have role "admin" in Firestore users/{uid}.',
+          };
+        }
+
+        setHasServerAdminRole(true);
+        setAdminRoleChecked(true);
+        setAdminAuthChecked(true);
+        return { ok: true };
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : '';
+        const msg = err instanceof Error ? err.message : 'Admin login failed.';
         return {
           ok: false,
-          error: data.error || 'Admin login failed.',
-          setupRequired: data.setupRequired,
+          error: code ? `[${code}] ${msg}` : msg,
         };
       }
-      adminSessionTokenRef.current = data.sessionToken || null;
-      wipeLegacyStoredAdminToken();
-      const status = await refreshAdminAuth();
-      if (!status?.authenticated) {
-        adminSessionTokenRef.current = null;
-        return {
-          ok: false,
-          error: 'Administrator session could not be established. Please try again.',
-        };
-      }
-      return { ok: true };
     },
-    [user, hasServerSupabaseAdmin, refreshAdminAuth]
+    []
   );
 
   const logoutAdmin = useCallback(async () => {
-    try {
-      await adminFetch('/api/admin/auth/logout', { method: 'POST' });
-    } catch {
-      // ignore
-    }
-    adminSessionTokenRef.current = null;
-    wipeLegacyStoredAdminToken();
-    setServerOrders([]);
-    setServerUsers([]);
-    setServerTickets([]);
-    setServerLogs([]);
-    await refreshAdminAuth();
-  }, [adminFetch, refreshAdminAuth]);
+    await logout();
+  }, [logout]);
 
-  const changeAdminPassword = useCallback(
-    async (params: {
-      currentPassword: string;
-      newPassword: string;
-    }): Promise<{ ok: boolean; error?: string }> => {
-      const res = await adminFetch('/api/admin/auth/change-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(params),
-      });
-      const data = (await res.json()) as {
-        ok?: boolean;
-        sessionToken?: string;
-        error?: string;
-      };
-      if (!res.ok || !data.ok) {
-        return { ok: false, error: data.error || 'Failed to update password.' };
-      }
-      if (data.sessionToken) {
-        adminSessionTokenRef.current = data.sessionToken;
-        wipeLegacyStoredAdminToken();
-      }
-      await refreshAdminAuth();
-      return { ok: true };
-    },
-    [adminFetch, refreshAdminAuth]
-  );
+  const changeAdminPassword = useCallback(async (): Promise<{ ok: boolean; error?: string }> => {
+    return {
+      ok: false,
+      error: 'Admin passwords are managed directly in Firebase Authentication.',
+    };
+  }, []);
 
   const updateMinecraftUsername = useCallback(
     async (username: string) => {
@@ -2332,6 +2150,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     loginAdmin,
     logoutAdmin,
     changeAdminPassword,
+    apiFetch,
     playerFetch,
     adminFetch,
     storeLoading,

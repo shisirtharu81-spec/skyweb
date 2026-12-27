@@ -5,30 +5,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  ADMIN_SESSION_COOKIE_NAME,
-  createFirestoreAdminAuthManager,
-  type SafeAdminUser,
-} from './server/adminAuth.ts';
-import {
   applyDeliveryAcknowledgement,
   claimQueuedDeliveries,
   createFirestoreSecretsManager,
   enqueueDeliveriesForOrder,
+  getOptionalIntegrationEnvStatus,
   maskSecret,
 } from './server/deliveryEngine.ts';
 import {
   formatDatabaseError,
+  getFirebaseAdminAuth,
   getFirebaseAdminConfig,
   getFirebaseAdminDb,
+  isFirestoreNotFoundError,
 } from './server/firebaseAdmin.ts';
 import { createFirestoreStorePersistence } from './server/firestoreStore.ts';
 import {
-  createRbacMiddleware,
+  createFirebaseAuthMiddleware,
+  createFirestoreUserRoleReader,
   extractBearerToken,
   isTrustedSameOrigin,
-  verifySupabaseAccessToken,
-  type RbacRequest,
-} from './server/supabaseAuth.ts';
+  type AuthenticatedRequest,
+} from './server/firebaseAuth.ts';
 import {
   buildEsewaPaymentForm,
   decodeEsewaCallbackData,
@@ -78,8 +76,13 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+const envPort = Number(process.env.PORT);
+const nginxPort = Number(process.env.NGINX_PORT);
+const PORT =
+  IS_PROD && envPort > 0 && envPort !== nginxPort
+    ? envPort
+    : Number(process.env.DEFAULT_APP_PORT) || 3000;
 
 interface ServerStatusPayload {
   ip: string;
@@ -211,25 +214,6 @@ async function queryMinecraftServer(ip: string): Promise<ServerStatusPayload> {
   return unreachablePayload;
 }
 
-function parseCookies(cookieHeader: string | undefined): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!cookieHeader) return result;
-  for (const part of cookieHeader.split(';')) {
-    const eqIndex = part.indexOf('=');
-    if (eqIndex <= 0) continue;
-    const key = part.slice(0, eqIndex).trim();
-    const val = part.slice(eqIndex + 1).trim();
-    if (key) {
-      try {
-        result[key] = decodeURIComponent(val);
-      } catch {
-        result[key] = val;
-      }
-    }
-  }
-  return result;
-}
-
 function getClientIp(req: express.Request): string {
   const forwarded = req.headers['x-forwarded-for'];
   const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
@@ -245,43 +229,6 @@ function isHttpsRequest(req: express.Request): boolean {
     return true;
   }
   return Boolean(req.secure || req.protocol === 'https');
-}
-
-function setAdminSessionCookie(
-  req: express.Request,
-  res: express.Response,
-  token: string,
-  maxAgeSeconds: number
-) {
-  const https = isHttpsRequest(req);
-  const parts = [
-    `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
-    'Path=/',
-    'HttpOnly',
-    `Max-Age=${maxAgeSeconds}`,
-    https ? 'SameSite=None' : 'SameSite=Lax',
-  ];
-  if (https) {
-    parts.push('Secure');
-    parts.push('Partitioned');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
-}
-
-function clearAdminSessionCookie(req: express.Request, res: express.Response) {
-  const https = isHttpsRequest(req);
-  const parts = [
-    `${ADMIN_SESSION_COOKIE_NAME}=`,
-    'Path=/',
-    'HttpOnly',
-    'Max-Age=0',
-    https ? 'SameSite=None' : 'SameSite=Lax',
-  ];
-  if (https) {
-    parts.push('Secure');
-    parts.push('Partitioned');
-  }
-  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 
@@ -333,22 +280,12 @@ async function startServer() {
 
   const firebaseConfig = getFirebaseAdminConfig();
   const firestoreDb = getFirebaseAdminDb();
-  const adminAuth = createFirestoreAdminAuthManager(firestoreDb);
+  const firebaseAuth = getFirebaseAdminAuth();
   const storePersistence = createFirestoreStorePersistence(firestoreDb);
   const secretsManager = createFirestoreSecretsManager(firestoreDb);
 
-  // Best-effort non-fatal boot check so server still binds to port 3000 even
-  // if IAM roles/datastore.user has not been granted yet.
-  try {
-    await adminAuth.bootstrapInitialAdminIfEmpty();
-    await secretsManager.readSecrets();
-    console.log(
-      `[Firestore] Connected to project=${firebaseConfig.projectId} database=${firebaseConfig.firestoreDatabaseId || '(default)'}`
-    );
-  } catch (err) {
-    const dbErr = formatDatabaseError(err);
-    console.warn(`[Firestore] Startup check warning (${dbErr.code}): ${dbErr.error}`);
-  }
+  // Note: Firestore connectivity check runs non-blocking after app.listen()
+  // so the server always binds to its port immediately even if Firestore is slow or unconfigured.
 
   const asyncRoute = (
     handler: (
@@ -362,75 +299,10 @@ async function startServer() {
     };
   };
 
-  type PreloadedAdminReq = express.Request & {
-    _sessionAdminResolved?: { admin: SafeAdminUser | null; fromCookie: boolean };
-  };
-
-  const resolveSessionAdminAsync = async (
-    req: express.Request
-  ): Promise<{ admin: SafeAdminUser | null; fromCookie: boolean }> => {
-    const cookies = parseCookies(req.headers.cookie);
-    if (cookies[ADMIN_SESSION_COOKIE_NAME]) {
-      const cookieAdmin = await adminAuth.verifySessionToken(cookies[ADMIN_SESSION_COOKIE_NAME]);
-      if (cookieAdmin) return { admin: cookieAdmin, fromCookie: true };
-    }
-    const bearerToken = extractBearerToken(req);
-    if (bearerToken) {
-      const bearerAdmin = await adminAuth.verifySessionToken(bearerToken);
-      if (bearerAdmin) return { admin: bearerAdmin, fromCookie: false };
-    }
-    return { admin: null, fromCookie: false };
-  };
-
-  const preloadSessionAdmin: express.RequestHandler = asyncRoute(async (req, _res, next) => {
-    const preReq = req as PreloadedAdminReq;
-    if (!preReq._sessionAdminResolved) {
-      preReq._sessionAdminResolved = await resolveSessionAdminAsync(req);
-    }
-    next();
+  const { requireFirebaseAuth, requireAdmin } = createFirebaseAuthMiddleware({
+    verifyIdToken: (token) => firebaseAuth.verifyIdToken(token),
+    getUserRole: createFirestoreUserRoleReader(firestoreDb),
   });
-
-  const resolveSessionAdmin = (
-    req: express.Request
-  ): { admin: SafeAdminUser | null; fromCookie: boolean } => {
-    return (req as PreloadedAdminReq)._sessionAdminResolved || { admin: null, fromCookie: false };
-  };
-
-  const resolveAdminFromRequest = async (req: express.Request): Promise<SafeAdminUser | null> => {
-    const preReq = req as PreloadedAdminReq;
-    if (preReq._sessionAdminResolved) return preReq._sessionAdminResolved.admin;
-    const resolved = await resolveSessionAdminAsync(req);
-    preReq._sessionAdminResolved = resolved;
-    return resolved.admin;
-  };
-
-  const { requireAuthUser, requireAdminAuth: baseRequireAdminAuth } = createRbacMiddleware({
-    resolveSessionAdmin,
-    verifyAccessToken: verifySupabaseAccessToken,
-  });
-
-  const requireAdminAuth: express.RequestHandler = (req, res, next) => {
-    // Only preload Firestore admin session when a session cookie or bearer token is present
-    const hasCookie = Boolean(parseCookies(req.headers.cookie)[ADMIN_SESSION_COOKIE_NAME]);
-    const hasBearer = Boolean(extractBearerToken(req));
-    if (hasCookie || hasBearer) {
-      preloadSessionAdmin(req, res, (err?: unknown) => {
-        if (err) {
-          // If Firestore is temporarily unreachable for cookie lookup, still pass through
-          // only if a Supabase bearer token is available; otherwise surface DB error.
-          if (hasBearer && !hasCookie) {
-            baseRequireAdminAuth(req, res, next);
-            return;
-          }
-          next(err);
-          return;
-        }
-        baseRequireAdminAuth(req, res, next);
-      });
-      return;
-    }
-    baseRequireAdminAuth(req, res, next);
-  };
 
   const requirePluginAuth: express.RequestHandler = asyncRoute(async (req, res, next) => {
     if (!checkRateLimit(`plugin:${getClientIp(req)}`, 120)) {
@@ -564,6 +436,7 @@ async function startServer() {
     res.json({
       ok: true,
       service: 'volexmc-store',
+      auth: 'firebase',
       storage: 'firestore',
       projectId: firebaseConfig.projectId,
       databaseId: firebaseConfig.firestoreDatabaseId || '(default)',
@@ -654,27 +527,27 @@ async function startServer() {
     });
   }));
 
-  // Verified Supabase session & server-side role check
-  app.get('/api/auth/me', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  // Verified Firebase ID token & Firestore users/{uid}.role check
+  app.get('/api/auth/me', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const state = await storePersistence.readState();
     const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
-    const isAdminUser = identity.isAuthorizedAdmin || existing?.role === 'admin';
+    const isAdminUser = identity.role === 'admin';
     res.json({
       uid: identity.uid,
       email: identity.email,
       emailVerified: identity.emailVerified,
       displayName: existing?.displayName || identity.displayName,
       photoURL: existing?.photoURL || identity.photoURL,
-      role: isAdminUser ? 'ADMIN' : 'USER',
+      role: identity.role,
       isAdmin: isAdminUser,
       profile: existing || null,
     });
   }));
 
   // Update authenticated player's Minecraft username safely
-  app.patch('/api/player/profile', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.patch('/api/player/profile', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const body = (req.body || {}) as { minecraftUsername?: string; displayName?: string };
     const state = await storePersistence.readState();
     const existing = state.users.find((u) => String(u.uid || '') === identity.uid);
@@ -694,7 +567,7 @@ async function startServer() {
       displayName: String(body.displayName || existing?.displayName || identity.displayName || 'VOLEXMC Player').slice(0, 100),
       ...(cleanedIgn ? { minecraftUsername: cleanedIgn } : {}),
       photoURL: String(existing?.photoURL || identity.photoURL || ''),
-      role: existing?.role === 'admin' || identity.isAuthorizedAdmin ? 'admin' : 'user',
+      role: identity.role,
       status: existing?.status === 'Suspended' ? 'Suspended' : 'Active',
       createdAt: existing?.createdAt || now,
       updatedAt: now,
@@ -704,14 +577,14 @@ async function startServer() {
   }));
 
   // Player-synced state (notifications, wishlist, orders, tickets, refunds, stats, profile)
-  app.get('/api/player/state', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.get('/api/player/state', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const requestedUid = String(req.query.uid || '').trim();
-    if (requestedUid && requestedUid !== identity.uid && !identity.isAuthorizedAdmin) {
+    if (requestedUid && requestedUid !== identity.uid && identity.role !== 'admin') {
       res.status(403).json({ error: 'Forbidden: cannot access another player profile.' });
       return;
     }
-    const uid = requestedUid && identity.isAuthorizedAdmin ? requestedUid : identity.uid;
+    const uid = requestedUid && identity.role === 'admin' ? requestedUid : identity.uid;
     const ign = String(req.query.ign || '').trim();
     const state = await storePersistence.readState();
     const notifications = (state.notifications || [])
@@ -757,8 +630,8 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/player/wishlist', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.post('/api/player/wishlist', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const body = (req.body || {}) as { uid?: string; productId?: string };
     const requestedUid = String(body.uid || '').trim();
     if (requestedUid && requestedUid !== identity.uid) {
@@ -786,8 +659,8 @@ async function startServer() {
     res.json({ ok: true, added, wishlistIds: wishlists[uid] });
   }));
 
-  app.post('/api/player/notifications/read', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.post('/api/player/notifications/read', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const body = (req.body || {}) as { uid?: string; notificationId?: string };
     const requestedUid = String(body.uid || '').trim();
     if (requestedUid && requestedUid !== identity.uid) {
@@ -807,8 +680,8 @@ async function startServer() {
     res.json({ ok: true });
   }));
 
-  app.post('/api/player/refund-request', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.post('/api/player/refund-request', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const body = (req.body || {}) as {
       orderId?: string;
       userId?: string;
@@ -872,8 +745,8 @@ async function startServer() {
   }));
 
   // Manual eSewa QR Payment Submission (requires JPG/PNG/WEBP <=5MB screenshot + unique Transaction ID)
-  app.post('/api/orders/manual-esewa', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.post('/api/orders/manual-esewa', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     if (!checkRateLimit(`manual_esewa:${identity.uid}`, 20)) {
       res.status(429).json({ error: 'Too many order submissions. Please wait a moment.' });
       return;
@@ -1096,8 +969,8 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/orders/sync', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.post('/api/orders/sync', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const order = req.body as Record<string, unknown> | undefined;
     if (!order || typeof order.id !== 'string' || typeof order.minecraftUsername !== 'string') {
       res.status(400).json({ error: 'Invalid order payload.' });
@@ -1236,8 +1109,8 @@ async function startServer() {
   // ========================================================================
   // Player Minecraft Account Linking API (/api/account/*)
   // ========================================================================
-  app.get('/api/account/link-status', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.get('/api/account/link-status', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const state = await storePersistence.readState();
     const account = (state.linked_accounts || []).find((a) => a.user_id === identity.uid) || null;
     const nowMs = Date.now();
@@ -1262,8 +1135,8 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/account/link-code', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.post('/api/account/link-code', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     if (!checkRateLimit(`link_code:${identity.uid}:${getClientIp(req)}`, 10)) {
       res.status(429).json({ error: 'Too many code requests. Please wait a minute and try again.' });
       return;
@@ -1293,8 +1166,8 @@ async function startServer() {
     });
   }));
 
-  app.delete('/api/account/link', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.delete('/api/account/link', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const state = await storePersistence.readState();
     const nextLinks = (state.linked_accounts || []).filter((a) => a.user_id !== identity.uid);
     await storePersistence.writeState({
@@ -1304,8 +1177,8 @@ async function startServer() {
     res.json({ ok: true, linked: false });
   }));
 
-  app.post('/api/users/sync', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.post('/api/users/sync', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const profile = req.body as Record<string, unknown> | undefined;
     if (!profile) {
       res.status(400).json({ error: 'Invalid user profile payload.' });
@@ -1343,8 +1216,8 @@ async function startServer() {
     res.json({ ok: true, role: existing?.role === 'admin' ? 'admin' : 'user' });
   }));
 
-  app.post('/api/tickets/sync', requireAuthUser, asyncRoute(async (req, res) => {
-    const identity = (req as RbacRequest).authUser!;
+  app.post('/api/tickets/sync', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const identity = (req as AuthenticatedRequest).user!;
     const ticket = req.body as Record<string, unknown> | undefined;
     if (!ticket || typeof ticket.id !== 'string' || typeof ticket.subject !== 'string') {
       res.status(400).json({ error: 'Invalid ticket payload.' });
@@ -1370,15 +1243,36 @@ async function startServer() {
   // eSewa (Nepal) ePay v2 Payment Gateway API (Server-Signed & Verified)
   // ========================================================================
   app.get('/api/payments/esewa/status', asyncRoute(async (_req, res) => {
-    const cfg = await secretsManager.getEsewaConfig();
-    res.json({
-      configured: Boolean(cfg.merchantCode && cfg.secretKey),
-      mode: cfg.mode,
-    });
+    const optionalEnv = getOptionalIntegrationEnvStatus();
+    if (!optionalEnv.esewaConfigured) {
+      res.json({
+        configured: false,
+        mode: normalizeEsewaMode(process.env.ESEWA_MODE),
+        source: 'env',
+      });
+      return;
+    }
+    try {
+      const cfg = await secretsManager.getEsewaConfig();
+      res.json({
+        configured: Boolean(cfg.merchantCode && cfg.secretKey),
+        mode: cfg.mode,
+      });
+    } catch (err) {
+      if (isFirestoreNotFoundError(err)) {
+        res.json({
+          configured: optionalEnv.esewaConfigured,
+          mode: normalizeEsewaMode(process.env.ESEWA_MODE),
+          source: 'env-fallback',
+        });
+        return;
+      }
+      throw err;
+    }
   }));
 
-  app.post('/api/payments/esewa/initiate', requireAuthUser, asyncRoute(async (req, res) => {
-    const authUser = (req as RbacRequest).authUser!;
+  app.post('/api/payments/esewa/initiate', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).user!;
     if (!checkRateLimit(`esewa:init:${authUser.uid}`, 20)) {
       res.status(429).json({ error: 'Too many eSewa payment requests. Please wait a minute.' });
       return;
@@ -1750,15 +1644,15 @@ async function startServer() {
     res.redirect('/payment/esewa/failure?reason=cancelled');
   }));
 
-  app.get('/api/payments/esewa/order-status/:orderId', requireAuthUser, asyncRoute(async (req, res) => {
-    const authUser = (req as RbacRequest).authUser!;
+  app.get('/api/payments/esewa/order-status/:orderId', requireFirebaseAuth, asyncRoute(async (req, res) => {
+    const authUser = (req as AuthenticatedRequest).user!;
     const state = await storePersistence.readState();
     const order = (state.storebridge_orders || []).find((o) => o.id === req.params.orderId);
     if (!order) {
       res.status(404).json({ error: 'Order not found.' });
       return;
     }
-    if (order.user_id && order.user_id !== authUser.uid && !authUser.isAuthorizedAdmin) {
+    if (order.user_id && order.user_id !== authUser.uid && authUser.role !== 'admin') {
       res.status(403).json({ error: 'Not authorized to inspect this order.' });
       return;
     }
@@ -2024,134 +1918,13 @@ async function startServer() {
     });
   }));
 
-  // Admin Auth Endpoints
-  app.get('/api/admin/auth/status', asyncRoute(async (req, res) => {
-    const configured = await adminAuth.hasConfiguredAdmin();
-    const bearer = extractBearerToken(req);
-    if (bearer) {
-      const fbIdentity = await verifySupabaseAccessToken(bearer);
-      if (fbIdentity && !fbIdentity.isAuthorizedAdmin) {
-        res.json({
-          configured,
-          setupRequired: !configured,
-          authenticated: false,
-          admin: null,
-        });
-        return;
-      }
-    }
-    const admin = await resolveAdminFromRequest(req);
-    res.json({
-      configured,
-      setupRequired: !configured,
-      authenticated: Boolean(admin),
-      admin,
-    });
-  }));
-
-  app.post('/api/admin/auth/login', asyncRoute(async (req, res) => {
-    if (!isTrustedSameOrigin(req)) {
-      res.status(403).json({ error: 'Cross-origin admin login request blocked.' });
-      return;
-    }
-    const bearer = extractBearerToken(req);
-    if (bearer) {
-      const fbIdentity = await verifySupabaseAccessToken(bearer);
-      if (fbIdentity && !fbIdentity.isAuthorizedAdmin) {
-        res.status(403).json({ error: 'Standard player accounts cannot access the administrator portal.' });
-        return;
-      }
-    }
-    const body = (req.body || {}) as {
-      identifier?: string;
-      email?: string;
-      password?: string;
-      rememberMe?: boolean;
-    };
-    const identifier = String(body.identifier ?? body.email ?? '');
-    const password = String(body.password ?? '');
-    const rememberMe = Boolean(body.rememberMe);
-    const clientKey = getClientIp(req);
-
-    const result = await adminAuth.authenticate({
-      identifier,
-      password,
-      rememberMe,
-      clientKey,
-    });
-
-    if (!result.ok) {
-      if (result.retryAfterSeconds) {
-        res.setHeader('Retry-After', String(result.retryAfterSeconds));
-      }
-      res.status(result.status).json({
-        error: result.error,
-        setupRequired: Boolean(result.setupRequired),
-        retryAfterSeconds: result.retryAfterSeconds,
-      });
-      return;
-    }
-
-    await storePersistence.appendActivityLog({
-      actorEmail: result.admin.email,
-      action: 'ADMIN_LOGIN',
-      target: 'Admin Session',
-      details: `Signed in from ${clientKey}`,
-    });
-
-    setAdminSessionCookie(req, res, result.token, result.maxAgeSeconds);
-    res.json({
-      authenticated: true,
-      admin: result.admin,
-      sessionToken: result.token,
-    });
-  }));
-
-  app.post('/api/admin/auth/logout', asyncRoute(async (req, res) => {
-    const admin = await resolveAdminFromRequest(req);
-    if (admin) {
-      await adminAuth.revokeAdminSession(admin.id);
-      await storePersistence.appendActivityLog({
-        actorEmail: admin.email,
-        action: 'ADMIN_LOGOUT',
-        target: 'Admin Session',
-        details: 'Administrator signed out',
-      });
-    }
-    clearAdminSessionCookie(req, res);
-    res.json({ authenticated: false });
-  }));
-
-  app.post('/api/admin/auth/change-password', requireAdminAuth, asyncRoute(async (req, res) => {
-    const admin = (req as express.Request & { adminUser: SafeAdminUser }).adminUser;
-    const body = (req.body || {}) as { currentPassword?: string; newPassword?: string };
-    const result = await adminAuth.changePassword({
-      adminId: admin.id,
-      currentPassword: String(body.currentPassword || ''),
-      newPassword: String(body.newPassword || ''),
-    });
-
-    if (!result.ok) {
-      res.status(result.status).json({ error: result.error });
-      return;
-    }
-
-    await storePersistence.appendActivityLog({
-      actorEmail: admin.email,
-      action: 'PASSWORD_ROTATED',
-      target: 'Admin Security',
-      details: 'Administrator password updated and session cookie rotated',
-    });
-
-    setAdminSessionCookie(req, res, result.token, result.maxAgeSeconds);
-    res.json({ ok: true, admin: result.admin, sessionToken: result.token });
-  }));
-
-  const actorOf = (req: express.Request) =>
-    (req as express.Request & { adminUser?: SafeAdminUser }).adminUser?.email || 'admin';
+  const actorOf = (req: express.Request) => {
+    const user = (req as AuthenticatedRequest).user;
+    return user?.email || user?.uid || 'admin';
+  };
 
   // Protected Admin Management API (/api/admin/*)
-  app.get('/api/admin/overview', requireAdminAuth, asyncRoute(async (_req, res) => {
+  app.get('/api/admin/overview', requireAdmin, asyncRoute(async (_req, res) => {
     const state = await storePersistence.readState();
     res.json({
       orders: state.orders,
@@ -2173,13 +1946,13 @@ async function startServer() {
     });
   }));
 
-  app.get('/api/admin/activity-logs', requireAdminAuth, asyncRoute(async (_req, res) => {
+  app.get('/api/admin/activity-logs', requireAdmin, asyncRoute(async (_req, res) => {
     const state = await storePersistence.readState();
     res.json({ logs: state.activityLogs || [] });
   }));
 
   // Website Editor Draft / Publish / Discard / Versions
-  app.get('/api/admin/website', requireAdminAuth, asyncRoute(async (_req, res) => {
+  app.get('/api/admin/website', requireAdmin, asyncRoute(async (_req, res) => {
     const state = await storePersistence.readState();
     res.json({
       published: state.websitePublished || null,
@@ -2188,7 +1961,7 @@ async function startServer() {
     });
   }));
 
-  app.put('/api/admin/website/draft', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/website/draft', requireAdmin, asyncRoute(async (req, res) => {
     const draftPayload = (req.body || {}) as Record<string, unknown>;
     const updated = await storePersistence.saveWebsiteDraft(draftPayload);
     await storePersistence.appendActivityLog({
@@ -2205,7 +1978,7 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/admin/website/publish', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/website/publish', requireAdmin, asyncRoute(async (req, res) => {
     const body = req.body as Record<string, unknown> | undefined;
     const override = body && Object.keys(body).length > 0 ? body : undefined;
     const updated = await storePersistence.publishWebsiteDraft(override, actorOf(req));
@@ -2224,7 +1997,7 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/admin/website/versions/:id/restore', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/website/versions/:id/restore', requireAdmin, asyncRoute(async (req, res) => {
     const updated = await storePersistence.restoreWebsiteVersion(req.params.id);
     if (!updated) {
       res.status(404).json({ error: 'Version snapshot not found.' });
@@ -2243,7 +2016,7 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/admin/website/discard', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/website/discard', requireAdmin, asyncRoute(async (req, res) => {
     const updated = await storePersistence.discardWebsiteDraft();
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
@@ -2258,7 +2031,7 @@ async function startServer() {
     });
   }));
 
-  app.put('/api/admin/products/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/products/:id', requireAdmin, asyncRoute(async (req, res) => {
     const rawBody = (req.body || {}) as Record<string, unknown>;
     const item: Record<string, unknown> = {
       ...rawBody,
@@ -2285,7 +2058,7 @@ async function startServer() {
     res.json({ ok: true, item });
   }));
 
-  app.delete('/api/admin/products/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/products/:id', requireAdmin, asyncRoute(async (req, res) => {
     await storePersistence.deleteCollectionItem('products', req.params.id);
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
@@ -2296,7 +2069,7 @@ async function startServer() {
     res.json({ ok: true });
   }));
 
-  app.put('/api/admin/categories/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/categories/:id', requireAdmin, asyncRoute(async (req, res) => {
     const item: Record<string, unknown> = {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
@@ -2311,7 +2084,7 @@ async function startServer() {
     res.json({ ok: true, item });
   }));
 
-  app.delete('/api/admin/categories/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/categories/:id', requireAdmin, asyncRoute(async (req, res) => {
     await storePersistence.deleteCollectionItem('categories', req.params.id);
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
@@ -2323,7 +2096,7 @@ async function startServer() {
   }));
 
   // Coupons CRUD
-  app.put('/api/admin/coupons/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/coupons/:id', requireAdmin, asyncRoute(async (req, res) => {
     const body = req.body as Partial<CouponItem>;
     const code = String(body.code || req.params.id).trim().toUpperCase();
     const coupon: CouponItem = {
@@ -2355,7 +2128,7 @@ async function startServer() {
     res.json({ ok: true, coupon, coupons: list });
   }));
 
-  app.delete('/api/admin/coupons/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/coupons/:id', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const next = (state.coupons || []).filter((c) => c.id !== req.params.id);
     await storePersistence.writeState({ ...state, coupons: next }, state);
@@ -2369,7 +2142,7 @@ async function startServer() {
   }));
 
   // Announcements & Server Events CRUD
-  app.put('/api/admin/announcements/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/announcements/:id', requireAdmin, asyncRoute(async (req, res) => {
     const body = req.body as Partial<AnnouncementItem>;
     const now = new Date().toISOString();
     const state = await storePersistence.readState();
@@ -2400,7 +2173,7 @@ async function startServer() {
     res.json({ ok: true, item, announcements: list });
   }));
 
-  app.delete('/api/admin/announcements/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/announcements/:id', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const next = (state.announcements || []).filter((a) => a.id !== req.params.id);
     await storePersistence.writeState({ ...state, announcements: next }, state);
@@ -2413,7 +2186,7 @@ async function startServer() {
     res.json({ ok: true, announcements: next });
   }));
 
-  app.put('/api/admin/events/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/events/:id', requireAdmin, asyncRoute(async (req, res) => {
     const body = req.body as Partial<ServerEventItem>;
     const state = await storePersistence.readState();
     const list = [...(state.serverEvents || [])];
@@ -2441,7 +2214,7 @@ async function startServer() {
     res.json({ ok: true, item, serverEvents: list });
   }));
 
-  app.delete('/api/admin/events/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/events/:id', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const next = (state.serverEvents || []).filter((e) => e.id !== req.params.id);
     await storePersistence.writeState({ ...state, serverEvents: next }, state);
@@ -2454,7 +2227,7 @@ async function startServer() {
     res.json({ ok: true, serverEvents: next });
   }));
 
-  app.put('/api/admin/payment-methods/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/payment-methods/:id', requireAdmin, asyncRoute(async (req, res) => {
     const idLower = String(req.params.id || '').toLowerCase();
     const nameLower = String((req.body as { name?: unknown })?.name || '').toLowerCase();
     if (
@@ -2480,7 +2253,7 @@ async function startServer() {
     res.json({ ok: true, item });
   }));
 
-  app.put('/api/admin/site-config', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/site-config', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     state.siteConfig = { ...(req.body as Record<string, unknown>), updatedAt: new Date().toISOString() };
     await storePersistence.writeState(state);
@@ -2493,7 +2266,7 @@ async function startServer() {
     res.json({ ok: true, siteConfig: state.siteConfig });
   }));
 
-  app.put('/api/admin/store-settings', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/store-settings', requireAdmin, asyncRoute(async (req, res) => {
     const body = req.body as Partial<StoreRuntimeSettings>;
     const state = await storePersistence.readState();
     const current = state.storeSettings || DEFAULT_RUNTIME_SETTINGS;
@@ -2531,7 +2304,7 @@ async function startServer() {
     res.json({ ok: true, storeSettings: next });
   }));
 
-  app.patch('/api/admin/orders/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.patch('/api/admin/orders/:id', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as {
       status?: string;
       adminNotes?: string;
@@ -2676,7 +2449,7 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/admin/orders/:id/verify', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/orders/:id/verify', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const idx = state.orders.findIndex((o) => String(o.id || '') === req.params.id);
     if (idx === -1) {
@@ -2772,7 +2545,7 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/admin/orders/:id/reject', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/orders/:id/reject', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const idx = state.orders.findIndex((o) => String(o.id || '') === req.params.id);
     if (idx === -1) {
@@ -2833,7 +2606,7 @@ async function startServer() {
   }));
 
   // Delivery Queue Admin Actions
-  app.post('/api/admin/orders/:id/enqueue-delivery', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/orders/:id/enqueue-delivery', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const order = state.orders.find((o) => String(o.id || '') === req.params.id) as unknown as
       | OrderItem
@@ -2867,7 +2640,7 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/admin/deliveries/:jobId/mark-delivered', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/deliveries/:jobId/mark-delivered', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const ack = applyDeliveryAcknowledgement({
       jobs: state.deliveryJobs || [],
@@ -2929,7 +2702,7 @@ async function startServer() {
     });
   }));
 
-  app.post('/api/admin/deliveries/:jobId/retry', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/deliveries/:jobId/retry', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const jobs = [...(state.deliveryJobs || [])];
     const idx = jobs.findIndex((j) => j.id === req.params.jobId);
@@ -2965,7 +2738,7 @@ async function startServer() {
   }));
 
   // Refund Requests Approval / Rejection
-  app.patch('/api/admin/refunds/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.patch('/api/admin/refunds/:id', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { decision?: 'Approved' | 'Rejected'; adminNote?: string };
     if (body.decision !== 'Approved' && body.decision !== 'Rejected') {
       res.status(400).json({ error: 'decision must be Approved or Rejected.' });
@@ -3027,11 +2800,11 @@ async function startServer() {
   }));
 
   // Server Integration & Secrets Management
-  app.get('/api/admin/integration', requireAdminAuth, asyncRoute(async (_req, res) => {
+  app.get('/api/admin/integration', requireAdmin, asyncRoute(async (_req, res) => {
     res.json(await buildIntegrationStatus());
   }));
 
-  app.post('/api/admin/integration/rotate-key', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/integration/rotate-key', requireAdmin, asyncRoute(async (req, res) => {
     const rotated = await secretsManager.rotatePluginKey();
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
@@ -3046,7 +2819,7 @@ async function startServer() {
     });
   }));
 
-  app.put('/api/admin/integration/rcon', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/integration/rcon', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { host?: string; port?: number; password?: string };
     await secretsManager.updateRconConfig(body);
     await storePersistence.appendActivityLog({
@@ -3061,11 +2834,11 @@ async function startServer() {
   // ========================================================================
   // Admin StoreBridge ("Minecraft Server") Management API
   // ========================================================================
-  app.get('/api/admin/storebridge/status', requireAdminAuth, asyncRoute(async (_req, res) => {
+  app.get('/api/admin/storebridge/status', requireAdmin, asyncRoute(async (_req, res) => {
     res.json(await buildStoreBridgeStatus());
   }));
 
-  app.post('/api/admin/storebridge/pairing-code', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/storebridge/pairing-code', requireAdmin, asyncRoute(async (req, res) => {
     await secretsManager.regeneratePairingCode();
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
@@ -3076,7 +2849,7 @@ async function startServer() {
     res.json({ ok: true, ...(await buildStoreBridgeStatus()) });
   }));
 
-  app.patch('/api/admin/storebridge/settings', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.patch('/api/admin/storebridge/settings', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { autoQueueOnUnverifiedOrder?: boolean };
     const state = await storePersistence.readState();
     const nextMeta = {
@@ -3096,7 +2869,7 @@ async function startServer() {
     res.json({ ok: true, ...(await buildStoreBridgeStatus()) });
   }));
 
-  app.post('/api/admin/storebridge/test-order', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/storebridge/test-order', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as {
       player?: string;
       productId?: string;
@@ -3156,7 +2929,7 @@ async function startServer() {
     });
   }));
 
-  app.delete('/api/admin/storebridge/orders/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/storebridge/orders/:id', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const nextOrders = (state.storebridge_orders || []).filter((o) => o.id !== req.params.id);
     await storePersistence.writeState({ ...state, storebridge_orders: nextOrders }, state);
@@ -3169,7 +2942,7 @@ async function startServer() {
     res.json({ ok: true, ...(await buildStoreBridgeStatus()) });
   }));
 
-  app.delete('/api/admin/storebridge/linked-accounts/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/storebridge/linked-accounts/:id', requireAdmin, asyncRoute(async (req, res) => {
     const state = await storePersistence.readState();
     const target = (state.linked_accounts || []).find((a) => a.id === req.params.id);
     const nextLinks = (state.linked_accounts || []).filter((a) => a.id !== req.params.id);
@@ -3186,11 +2959,11 @@ async function startServer() {
   // ========================================================================
   // Admin eSewa (Nepal) Gateway Configuration & Orders API
   // ========================================================================
-  app.get('/api/admin/esewa/config', requireAdminAuth, asyncRoute(async (_req, res) => {
+  app.get('/api/admin/esewa/config', requireAdmin, asyncRoute(async (_req, res) => {
     res.json(await buildEsewaAdminStatus());
   }));
 
-  app.post('/api/admin/esewa/config', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/esewa/config', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as {
       merchantCode?: string;
       secretKey?: string;
@@ -3220,7 +2993,7 @@ async function startServer() {
     res.json({ ok: true, ...status });
   }));
 
-  app.get('/api/admin/esewa/orders', requireAdminAuth, asyncRoute(async (_req, res) => {
+  app.get('/api/admin/esewa/orders', requireAdmin, asyncRoute(async (_req, res) => {
     const state = await storePersistence.readState();
     const orders = (state.storebridge_orders || []).filter(
       (o) => Boolean(o.transaction_uuid) || typeof o.amount_npr === 'number'
@@ -3229,7 +3002,7 @@ async function startServer() {
   }));
 
   // Database Backup & Restore
-  app.get('/api/admin/backup', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.get('/api/admin/backup', requireAdmin, asyncRoute(async (req, res) => {
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
       action: 'BACKUP_EXPORTED',
@@ -3239,7 +3012,7 @@ async function startServer() {
     res.json(await storePersistence.exportBackupPayload());
   }));
 
-  app.post('/api/admin/backup/restore', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/backup/restore', requireAdmin, asyncRoute(async (req, res) => {
     try {
       await storePersistence.importBackupPayload(req.body);
       await storePersistence.appendActivityLog({
@@ -3256,7 +3029,7 @@ async function startServer() {
     }
   }));
 
-  app.patch('/api/admin/users/:uid/status', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.patch('/api/admin/users/:uid/status', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { status?: 'Active' | 'Suspended' };
     if (body.status !== 'Active' && body.status !== 'Suspended') {
       res.status(400).json({ error: 'Status must be Active or Suspended.' });
@@ -3283,7 +3056,7 @@ async function startServer() {
     res.json({ ok: true, user: state.users[idx] });
   }));
 
-  app.put('/api/admin/staff/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/staff/:id', requireAdmin, asyncRoute(async (req, res) => {
     const item: Record<string, unknown> = {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
@@ -3298,7 +3071,7 @@ async function startServer() {
     res.json({ ok: true, item });
   }));
 
-  app.delete('/api/admin/staff/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/staff/:id', requireAdmin, asyncRoute(async (req, res) => {
     await storePersistence.deleteCollectionItem('staff', req.params.id);
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
@@ -3309,7 +3082,7 @@ async function startServer() {
     res.json({ ok: true });
   }));
 
-  app.put('/api/admin/wiki/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/wiki/:id', requireAdmin, asyncRoute(async (req, res) => {
     const item: Record<string, unknown> = {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
@@ -3324,7 +3097,7 @@ async function startServer() {
     res.json({ ok: true, item });
   }));
 
-  app.delete('/api/admin/wiki/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/wiki/:id', requireAdmin, asyncRoute(async (req, res) => {
     await storePersistence.deleteCollectionItem('wikiArticles', req.params.id);
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
@@ -3335,7 +3108,7 @@ async function startServer() {
     res.json({ ok: true });
   }));
 
-  app.put('/api/admin/rules/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.put('/api/admin/rules/:id', requireAdmin, asyncRoute(async (req, res) => {
     const item: Record<string, unknown> = {
       ...(req.body as Record<string, unknown>),
       id: req.params.id,
@@ -3350,7 +3123,7 @@ async function startServer() {
     res.json({ ok: true, item });
   }));
 
-  app.delete('/api/admin/rules/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.delete('/api/admin/rules/:id', requireAdmin, asyncRoute(async (req, res) => {
     await storePersistence.deleteCollectionItem('rules', req.params.id);
     await storePersistence.appendActivityLog({
       actorEmail: actorOf(req),
@@ -3361,7 +3134,7 @@ async function startServer() {
     res.json({ ok: true });
   }));
 
-  app.patch('/api/admin/tickets/:id', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.patch('/api/admin/tickets/:id', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as { status?: string; adminReply?: string };
     const state = await storePersistence.readState();
     const idx = state.supportTickets.findIndex((t) => String(t.id || '') === req.params.id);
@@ -3397,7 +3170,7 @@ async function startServer() {
     res.json({ ok: true, ticket: state.supportTickets[idx] });
   }));
 
-  app.post('/api/admin/seed-defaults', requireAdminAuth, asyncRoute(async (req, res) => {
+  app.post('/api/admin/seed-defaults', requireAdmin, asyncRoute(async (req, res) => {
     const body = (req.body || {}) as Record<string, unknown>;
     const state = await storePersistence.readState();
     await storePersistence.writeState({
@@ -3421,11 +3194,23 @@ async function startServer() {
 
   // Express error middleware: returns clean JSON 503 for Firestore errors
   // without silently overwriting or falling back to default data.
-  app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  app.use('/api', (err: unknown, req: express.Request, res: express.Response, _next: express.NextFunction) => {
     const dbErr = formatDatabaseError(err);
-    console.error(`[API Error] ${dbErr.code}:`, err instanceof Error ? err.message : err);
+    const contextParts = [
+      `${req.method} ${req.originalUrl || req.path}`,
+      dbErr.operation ? `op=${dbErr.operation}` : '',
+      dbErr.path ? `path=${dbErr.path}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    console.error(`[API Error] ${dbErr.code} (${contextParts}):`, dbErr.error);
     if (!res.headersSent) {
-      res.status(dbErr.status).json({ error: dbErr.error, code: dbErr.code });
+      res.status(dbErr.status).json({
+        error: dbErr.error,
+        code: dbErr.code,
+        ...(dbErr.path ? { path: dbErr.path } : {}),
+        ...(dbErr.operation ? { operation: dbErr.operation } : {}),
+      });
     }
   });
 
@@ -3449,8 +3234,34 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`VOLEXMC server listening on http://0.0.0.0:${PORT}`);
+    const optionalEnv = getOptionalIntegrationEnvStatus();
+    if (!optionalEnv.anyConfigured) {
+      console.info(
+        '[Startup] Optional integrations not configured in env (eSewa, Minecraft plugin key, StoreBridge pairing code); skipping startup secrets sync.'
+      );
+      return;
+    }
+    // Non-blocking best-effort Firestore check when optional integrations are configured
+    void secretsManager
+      .readSecrets()
+      .then(() => {
+        console.log(
+          `[Firestore] Connected to project=${firebaseConfig.projectId} database=${firebaseConfig.firestoreDatabaseId || '(default)'}`
+        );
+      })
+      .catch((err) => {
+        const dbErr = formatDatabaseError(err);
+        console.warn(
+          `[Firestore] Startup check warning (${dbErr.code}${dbErr.path ? ` @ ${dbErr.path}` : ''}): ${dbErr.error}`
+        );
+      });
+  });
+
+  httpServer.on('error', (err) => {
+    console.error(`[Server] Failed to bind 0.0.0.0:${PORT}:`, err);
+    process.exit(1);
   });
 }
 

@@ -4,7 +4,7 @@ import { AlertTriangle, Crown, Loader2, Lock, Mail, ShieldCheck, User } from 'lu
 import { useStore } from '../context/StoreContext';
 import { MinecraftLinkCard } from '../components/MinecraftLinkCard';
 import { validateMinecraftUsername } from '../utils/storeLogic';
-import { isSupabaseConfigured } from '../lib/supabase';
+import { isFirebaseConfigured } from '../lib/firebase';
 
 export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const {
@@ -105,17 +105,17 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
           </p>
         </div>
 
-        {!isSupabaseConfigured && !user && (
+        {!isFirebaseConfigured && !user && (
           <div
             role="alert"
             className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-400/35 text-xs text-amber-100 flex items-start gap-2.5"
           >
             <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
             <span>
-              Supabase authentication is not configured yet. Set{' '}
-              <code className="text-amber-300 font-mono-nums">VITE_SUPABASE_URL</code> and{' '}
-              <code className="text-amber-300 font-mono-nums">VITE_SUPABASE_ANON_KEY</code> in
-              Settings → Secrets.
+              Firebase authentication is not configured yet. Set{' '}
+              <code className="text-amber-300 font-mono-nums">VITE_FIREBASE_API_KEY</code>,{' '}
+              <code className="text-amber-300 font-mono-nums">VITE_FIREBASE_AUTH_DOMAIN</code>, and{' '}
+              <code className="text-amber-300 font-mono-nums">VITE_FIREBASE_PROJECT_ID</code>.
             </span>
           </div>
         )}
@@ -125,7 +125,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
             <button
               type="button"
               onClick={handleGoogleAuth}
-              disabled={loading || !isSupabaseConfigured}
+              disabled={loading || !isFirebaseConfigured}
               className="w-full py-3 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-900 font-bold text-sm flex items-center justify-center gap-2.5 transition-colors cursor-pointer disabled:opacity-50"
             >
               {loading && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -208,7 +208,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
 
               <button
                 type="submit"
-                disabled={loading || !isSupabaseConfigured}
+                disabled={loading || !isFirebaseConfigured}
                 className="volex-glow-btn w-full py-2.5 rounded-xl text-sm font-bold text-white cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-2"
               >
                 {loading && <Loader2 className="w-4 h-4 animate-spin" />}
@@ -218,7 +218,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
 
             <div className="flex items-center justify-center gap-2 text-xs text-slate-400 pt-1">
               <ShieldCheck className="w-4 h-4 text-violet-400" aria-hidden="true" />
-              <span>Protected by Supabase Authentication</span>
+              <span>Protected by Firebase Authentication</span>
             </div>
           </div>
         ) : (

@@ -24,6 +24,7 @@ import type {
 import { DEFAULT_STOREBRIDGE_META } from './storeBridge.ts';
 import type { ActivityLogEntry, PersistedStoreState, PluginHeartbeatMeta } from './storeState.ts';
 import { maskPlayerName, parseTimestampToIsoDate } from '../src/utils/storeLogic.ts';
+import { withFirestoreContext } from './firebaseAdmin.ts';
 
 const MAX_BATCH_OPS = 400;
 
@@ -101,16 +102,23 @@ function stableJson(value: unknown): string {
   }
 }
 
-async function commitOpsInBatches(
-  db: Firestore,
-  ops: Array<(batch: WriteBatch) => void>
-): Promise<void> {
+interface BatchOp {
+  path: string;
+  apply: (batch: WriteBatch) => void;
+}
+
+async function commitOpsInBatches(db: Firestore, ops: BatchOp[]): Promise<void> {
   if (ops.length === 0) return;
   for (let i = 0; i < ops.length; i += MAX_BATCH_OPS) {
     const batch = db.batch();
     const chunk = ops.slice(i, i + MAX_BATCH_OPS);
-    for (const fn of chunk) fn(batch);
-    await batch.commit();
+    for (const op of chunk) op.apply(batch);
+    const previewPaths = chunk
+      .slice(0, 5)
+      .map((op) => op.path)
+      .join(', ');
+    const label = chunk.length > 5 ? `${previewPaths} (+${chunk.length - 5} more)` : previewPaths;
+    await withFirestoreContext('batch.commit', label, () => batch.commit());
   }
 }
 
@@ -120,7 +128,7 @@ function diffCollectionOps(params: {
   idGetter: (item: Record<string, unknown>) => string;
   prevList: Array<Record<string, unknown>>;
   nextList: Array<Record<string, unknown>>;
-}): Array<(batch: WriteBatch) => void> {
+}): BatchOp[] {
   const { db, collectionName, idGetter, prevList, nextList } = params;
   const prevMap = new Map<string, string>();
   for (const item of prevList) {
@@ -134,20 +142,28 @@ function diffCollectionOps(params: {
     if (id) nextMap.set(id, item);
   }
 
-  const ops: Array<(batch: WriteBatch) => void> = [];
+  const ops: BatchOp[] = [];
   const col = db.collection(collectionName);
 
   for (const [id, item] of nextMap.entries()) {
     const serialized = stableJson(item);
     if (prevMap.get(id) !== serialized) {
       const clean = stripUndefinedDeep(item);
-      ops.push((batch) => batch.set(col.doc(safeDocId(id)), clean));
+      const docId = safeDocId(id);
+      ops.push({
+        path: `${collectionName}/${docId}`,
+        apply: (batch) => batch.set(col.doc(docId), clean),
+      });
     }
   }
 
   for (const prevId of prevMap.keys()) {
     if (!nextMap.has(prevId)) {
-      ops.push((batch) => batch.delete(col.doc(safeDocId(prevId))));
+      const docId = safeDocId(prevId);
+      ops.push({
+        path: `${collectionName}/${docId}`,
+        apply: (batch) => batch.delete(col.doc(docId)),
+      });
     }
   }
 
@@ -175,6 +191,16 @@ function mapDocs<T>(snap: FirebaseFirestore.QuerySnapshot): T[] {
  */
 export function createFirestoreStorePersistence(db: Firestore) {
   const baselineSnapshots = new WeakMap<object, PersistedStoreState>();
+
+  const getDocTracked = (collectionName: string, docId: string) =>
+    withFirestoreContext('get', `${collectionName}/${docId}`, () =>
+      db.collection(collectionName).doc(docId).get()
+    );
+
+  const listColTracked = (collectionName: string, maxDocs: number) =>
+    withFirestoreContext('list', collectionName, () =>
+      db.collection(collectionName).limit(maxDocs).get()
+    );
 
   async function readState(): Promise<PersistedStoreState> {
     const [
@@ -209,36 +235,36 @@ export function createFirestoreStorePersistence(db: Firestore) {
       storebridgeOrdersSnap,
       activityLogsSnap,
     ] = await Promise.all([
-      db.collection(COLLECTIONS.siteConfig).doc('main').get(),
-      db.collection(COLLECTIONS.storeSettings).doc('main').get(),
-      db.collection(COLLECTIONS.websiteConfig).doc('published').get(),
-      db.collection(COLLECTIONS.websiteConfig).doc('draft').get(),
-      db.collection(COLLECTIONS.serverMeta).doc('pluginHeartbeat').get(),
-      db.collection(COLLECTIONS.serverMeta).doc('storebridgeMeta').get(),
-      db.collection(COLLECTIONS.serverMeta).doc('stateMeta').get(),
-      db.collection(COLLECTIONS.websiteVersions).limit(30).get(),
-      db.collection(COLLECTIONS.categories).limit(200).get(),
-      db.collection(COLLECTIONS.products).limit(500).get(),
-      db.collection(COLLECTIONS.paymentMethods).limit(100).get(),
-      db.collection(COLLECTIONS.staff).limit(200).get(),
-      db.collection(COLLECTIONS.wikiArticles).limit(300).get(),
-      db.collection(COLLECTIONS.rules).limit(300).get(),
-      db.collection(COLLECTIONS.coupons).limit(300).get(),
-      db.collection(COLLECTIONS.announcements).limit(200).get(),
-      db.collection(COLLECTIONS.serverEvents).limit(200).get(),
-      db.collection(COLLECTIONS.orders).limit(1000).get(),
-      db.collection(COLLECTIONS.users).limit(2000).get(),
-      db.collection(COLLECTIONS.supportTickets).limit(1000).get(),
-      db.collection(COLLECTIONS.refundRequests).limit(500).get(),
-      db.collection(COLLECTIONS.deliveryJobs).limit(500).get(),
-      db.collection(COLLECTIONS.deliveryLogs).limit(500).get(),
-      db.collection(COLLECTIONS.notifications).limit(400).get(),
-      db.collection(COLLECTIONS.wishlists).limit(2000).get(),
-      db.collection(COLLECTIONS.playerStats).limit(1000).get(),
-      db.collection(COLLECTIONS.linkedAccounts).limit(2000).get(),
-      db.collection(COLLECTIONS.authCodes).limit(500).get(),
-      db.collection(COLLECTIONS.storebridgeOrders).limit(1000).get(),
-      db.collection(COLLECTIONS.activityLogs).limit(250).get(),
+      getDocTracked(COLLECTIONS.siteConfig, 'main'),
+      getDocTracked(COLLECTIONS.storeSettings, 'main'),
+      getDocTracked(COLLECTIONS.websiteConfig, 'published'),
+      getDocTracked(COLLECTIONS.websiteConfig, 'draft'),
+      getDocTracked(COLLECTIONS.serverMeta, 'pluginHeartbeat'),
+      getDocTracked(COLLECTIONS.serverMeta, 'storebridgeMeta'),
+      getDocTracked(COLLECTIONS.serverMeta, 'stateMeta'),
+      listColTracked(COLLECTIONS.websiteVersions, 30),
+      listColTracked(COLLECTIONS.categories, 200),
+      listColTracked(COLLECTIONS.products, 500),
+      listColTracked(COLLECTIONS.paymentMethods, 100),
+      listColTracked(COLLECTIONS.staff, 200),
+      listColTracked(COLLECTIONS.wikiArticles, 300),
+      listColTracked(COLLECTIONS.rules, 300),
+      listColTracked(COLLECTIONS.coupons, 300),
+      listColTracked(COLLECTIONS.announcements, 200),
+      listColTracked(COLLECTIONS.serverEvents, 200),
+      listColTracked(COLLECTIONS.orders, 1000),
+      listColTracked(COLLECTIONS.users, 2000),
+      listColTracked(COLLECTIONS.supportTickets, 1000),
+      listColTracked(COLLECTIONS.refundRequests, 500),
+      listColTracked(COLLECTIONS.deliveryJobs, 500),
+      listColTracked(COLLECTIONS.deliveryLogs, 500),
+      listColTracked(COLLECTIONS.notifications, 400),
+      listColTracked(COLLECTIONS.wishlists, 2000),
+      listColTracked(COLLECTIONS.playerStats, 1000),
+      listColTracked(COLLECTIONS.linkedAccounts, 2000),
+      listColTracked(COLLECTIONS.authCodes, 500),
+      listColTracked(COLLECTIONS.storebridgeOrders, 1000),
+      listColTracked(COLLECTIONS.activityLogs, 250),
     ]);
 
     const wishlists: Record<string, string[]> = {};
@@ -359,17 +385,19 @@ export function createFirestoreStorePersistence(db: Firestore) {
       baselineSnapshots.get(next) ||
       (await readState());
     const nowIso = new Date().toISOString();
-    const ops: Array<(batch: WriteBatch) => void> = [];
+    const ops: BatchOp[] = [];
 
     const writeSingleton = (collectionName: string, docId: string, prevVal: unknown, nextVal: unknown) => {
       if (stableJson(prevVal) === stableJson(nextVal)) return;
       const ref = db.collection(collectionName).doc(docId);
+      const docPath = `${collectionName}/${docId}`;
       if (nextVal === undefined || nextVal === null) {
         if (prevVal !== undefined && prevVal !== null) {
-          ops.push((batch) => batch.delete(ref));
+          ops.push({ path: docPath, apply: (batch) => batch.delete(ref) });
         }
       } else {
-        ops.push((batch) => batch.set(ref, stripUndefinedDeep(nextVal as Record<string, unknown>)));
+        const clean = stripUndefinedDeep(nextVal as Record<string, unknown>);
+        ops.push({ path: docPath, apply: (batch) => batch.set(ref, clean) });
       }
     };
 
@@ -555,18 +583,25 @@ export function createFirestoreStorePersistence(db: Firestore) {
     const wlCol = db.collection(COLLECTIONS.wishlists);
     for (const [uid, productIds] of Object.entries(nextWishlists)) {
       if (stableJson(prevWishlists[uid]) !== stableJson(productIds)) {
-        ops.push((batch) =>
-          batch.set(wlCol.doc(safeDocId(uid)), {
-            userId: uid,
-            productIds: Array.isArray(productIds) ? productIds.map((p) => String(p)) : [],
-            updatedAt: nowIso,
-          })
-        );
+        const docId = safeDocId(uid);
+        ops.push({
+          path: `${COLLECTIONS.wishlists}/${docId}`,
+          apply: (batch) =>
+            batch.set(wlCol.doc(docId), {
+              userId: uid,
+              productIds: Array.isArray(productIds) ? productIds.map((p) => String(p)) : [],
+              updatedAt: nowIso,
+            }),
+        });
       }
     }
     for (const prevUid of Object.keys(prevWishlists)) {
       if (!(prevUid in nextWishlists)) {
-        ops.push((batch) => batch.delete(wlCol.doc(safeDocId(prevUid))));
+        const docId = safeDocId(prevUid);
+        ops.push({
+          path: `${COLLECTIONS.wishlists}/${docId}`,
+          apply: (batch) => batch.delete(wlCol.doc(docId)),
+        });
       }
     }
 
@@ -576,14 +611,21 @@ export function createFirestoreStorePersistence(db: Firestore) {
     const statsCol = db.collection(COLLECTIONS.playerStats);
     for (const [ignKey, statsObj] of Object.entries(nextStats)) {
       if (stableJson(prevStats[ignKey]) !== stableJson(statsObj)) {
-        ops.push((batch) =>
-          batch.set(statsCol.doc(safeDocId(ignKey)), stripUndefinedDeep(statsObj))
-        );
+        const docId = safeDocId(ignKey);
+        const clean = stripUndefinedDeep(statsObj);
+        ops.push({
+          path: `${COLLECTIONS.playerStats}/${docId}`,
+          apply: (batch) => batch.set(statsCol.doc(docId), clean),
+        });
       }
     }
     for (const prevKey of Object.keys(prevStats)) {
       if (!(prevKey in nextStats)) {
-        ops.push((batch) => batch.delete(statsCol.doc(safeDocId(prevKey))));
+        const docId = safeDocId(prevKey);
+        ops.push({
+          path: `${COLLECTIONS.playerStats}/${docId}`,
+          apply: (batch) => batch.delete(statsCol.doc(docId)),
+        });
       }
     }
 
@@ -593,11 +635,13 @@ export function createFirestoreStorePersistence(db: Firestore) {
     };
 
     if (ops.length > 0) {
-      ops.push((batch) =>
-        batch.set(db.collection(COLLECTIONS.serverMeta).doc('stateMeta'), {
-          updatedAt: nowIso,
-        })
-      );
+      ops.push({
+        path: `${COLLECTIONS.serverMeta}/stateMeta`,
+        apply: (batch) =>
+          batch.set(db.collection(COLLECTIONS.serverMeta).doc('stateMeta'), {
+            updatedAt: nowIso,
+          }),
+      });
       await commitOpsInBatches(db, ops);
     }
 
@@ -616,10 +660,10 @@ export function createFirestoreStorePersistence(db: Firestore) {
       details: entry.details,
       createdAt: new Date().toISOString(),
     };
-    await db
-      .collection(COLLECTIONS.activityLogs)
-      .doc(safeDocId(logItem.id))
-      .set(stripUndefinedDeep(logItem));
+    const docId = safeDocId(logItem.id);
+    await withFirestoreContext('set', `${COLLECTIONS.activityLogs}/${docId}`, () =>
+      db.collection(COLLECTIONS.activityLogs).doc(docId).set(stripUndefinedDeep(logItem))
+    );
     return logItem;
   }
 
@@ -632,10 +676,10 @@ export function createFirestoreStorePersistence(db: Firestore) {
       read: false,
       createdAt: new Date().toISOString(),
     };
-    await db
-      .collection(COLLECTIONS.notifications)
-      .doc(safeDocId(item.id))
-      .set(stripUndefinedDeep(item));
+    const docId = safeDocId(item.id);
+    await withFirestoreContext('set', `${COLLECTIONS.notifications}/${docId}`, () =>
+      db.collection(COLLECTIONS.notifications).doc(docId).set(stripUndefinedDeep(item))
+    );
     return item;
   }
 
@@ -649,14 +693,18 @@ export function createFirestoreStorePersistence(db: Firestore) {
       updatedAt: new Date().toISOString(),
     });
     const [publishedDoc, versionsSnap] = await Promise.all([
-      db.collection(COLLECTIONS.websiteConfig).doc('published').get(),
-      db.collection(COLLECTIONS.websiteVersions).limit(30).get(),
-      db.collection(COLLECTIONS.websiteConfig).doc('draft').set(payload),
+      getDocTracked(COLLECTIONS.websiteConfig, 'published'),
+      listColTracked(COLLECTIONS.websiteVersions, 30),
+      withFirestoreContext('set', `${COLLECTIONS.websiteConfig}/draft`, () =>
+        db.collection(COLLECTIONS.websiteConfig).doc('draft').set(payload)
+      ),
     ]);
-    await db
-      .collection(COLLECTIONS.serverMeta)
-      .doc('stateMeta')
-      .set({ updatedAt: payload.updatedAt }, { merge: true });
+    await withFirestoreContext('set', `${COLLECTIONS.serverMeta}/stateMeta`, () =>
+      db
+        .collection(COLLECTIONS.serverMeta)
+        .doc('stateMeta')
+        .set({ updatedAt: payload.updatedAt }, { merge: true })
+    );
     return {
       websiteDraft: payload,
       websitePublished: publishedDoc.exists
@@ -679,10 +727,10 @@ export function createFirestoreStorePersistence(db: Firestore) {
     websiteVersions: WebsiteVersionSnapshot[];
   }> {
     const [publishedDoc, draftDoc, siteConfigDoc, versionsSnap] = await Promise.all([
-      db.collection(COLLECTIONS.websiteConfig).doc('published').get(),
-      db.collection(COLLECTIONS.websiteConfig).doc('draft').get(),
-      db.collection(COLLECTIONS.siteConfig).doc('main').get(),
-      db.collection(COLLECTIONS.websiteVersions).limit(30).get(),
+      getDocTracked(COLLECTIONS.websiteConfig, 'published'),
+      getDocTracked(COLLECTIONS.websiteConfig, 'draft'),
+      getDocTracked(COLLECTIONS.siteConfig, 'main'),
+      listColTracked(COLLECTIONS.websiteVersions, 30),
     ]);
 
     const currentPublished = publishedDoc.exists
@@ -706,7 +754,7 @@ export function createFirestoreStorePersistence(db: Firestore) {
     }
 
     const nowIso = new Date().toISOString();
-    const ops: Array<(batch: WriteBatch) => void> = [];
+    const ops: BatchOp[] = [];
 
     if (currentPublished) {
       const snapshot: WebsiteVersionSnapshot = {
@@ -721,17 +769,22 @@ export function createFirestoreStorePersistence(db: Firestore) {
         createdAt: nowIso,
         config: currentPublished as unknown as WebsiteEditorConfig,
       };
-      ops.push((batch) =>
-        batch.set(
-          db.collection(COLLECTIONS.websiteVersions).doc(safeDocId(snapshot.id)),
-          stripUndefinedDeep(snapshot)
-        )
-      );
+      const snapId = safeDocId(snapshot.id);
+      ops.push({
+        path: `${COLLECTIONS.websiteVersions}/${snapId}`,
+        apply: (batch) =>
+          batch.set(
+            db.collection(COLLECTIONS.websiteVersions).doc(snapId),
+            stripUndefinedDeep(snapshot)
+          ),
+      });
       nextVersions = [snapshot, ...nextVersions];
       for (const stale of nextVersions.slice(15)) {
-        ops.push((batch) =>
-          batch.delete(db.collection(COLLECTIONS.websiteVersions).doc(safeDocId(stale.id)))
-        );
+        const staleId = safeDocId(stale.id);
+        ops.push({
+          path: `${COLLECTIONS.websiteVersions}/${staleId}`,
+          apply: (batch) => batch.delete(db.collection(COLLECTIONS.websiteVersions).doc(staleId)),
+        });
       }
       nextVersions = nextVersions.slice(0, 15);
     }
@@ -763,18 +816,25 @@ export function createFirestoreStorePersistence(db: Firestore) {
       updatedAt: nowIso,
     });
 
-    ops.push((batch) =>
-      batch.set(db.collection(COLLECTIONS.websiteConfig).doc('published'), publishedPayload)
-    );
-    ops.push((batch) =>
-      batch.set(db.collection(COLLECTIONS.websiteConfig).doc('draft'), publishedPayload)
-    );
-    ops.push((batch) =>
-      batch.set(db.collection(COLLECTIONS.siteConfig).doc('main'), mergedSiteConfig)
-    );
-    ops.push((batch) =>
-      batch.set(db.collection(COLLECTIONS.serverMeta).doc('stateMeta'), { updatedAt: nowIso })
-    );
+    ops.push({
+      path: `${COLLECTIONS.websiteConfig}/published`,
+      apply: (batch) =>
+        batch.set(db.collection(COLLECTIONS.websiteConfig).doc('published'), publishedPayload),
+    });
+    ops.push({
+      path: `${COLLECTIONS.websiteConfig}/draft`,
+      apply: (batch) =>
+        batch.set(db.collection(COLLECTIONS.websiteConfig).doc('draft'), publishedPayload),
+    });
+    ops.push({
+      path: `${COLLECTIONS.siteConfig}/main`,
+      apply: (batch) => batch.set(db.collection(COLLECTIONS.siteConfig).doc('main'), mergedSiteConfig),
+    });
+    ops.push({
+      path: `${COLLECTIONS.serverMeta}/stateMeta`,
+      apply: (batch) =>
+        batch.set(db.collection(COLLECTIONS.serverMeta).doc('stateMeta'), { updatedAt: nowIso }),
+    });
 
     await commitOpsInBatches(db, ops);
 
@@ -790,10 +850,7 @@ export function createFirestoreStorePersistence(db: Firestore) {
     websiteDraft: Record<string, unknown>;
     websiteVersions: WebsiteVersionSnapshot[];
   } | null> {
-    const versionDoc = await db
-      .collection(COLLECTIONS.websiteVersions)
-      .doc(safeDocId(versionId))
-      .get();
+    const versionDoc = await getDocTracked(COLLECTIONS.websiteVersions, safeDocId(versionId));
     if (!versionDoc.exists) return null;
     const match = versionDoc.data() as WebsiteVersionSnapshot;
     const nowIso = new Date().toISOString();
@@ -802,9 +859,13 @@ export function createFirestoreStorePersistence(db: Firestore) {
       updatedAt: nowIso,
     });
     const [versionsSnap] = await Promise.all([
-      db.collection(COLLECTIONS.websiteVersions).limit(30).get(),
-      db.collection(COLLECTIONS.websiteConfig).doc('draft').set(draftPayload),
-      db.collection(COLLECTIONS.serverMeta).doc('stateMeta').set({ updatedAt: nowIso }),
+      listColTracked(COLLECTIONS.websiteVersions, 30),
+      withFirestoreContext('set', `${COLLECTIONS.websiteConfig}/draft`, () =>
+        db.collection(COLLECTIONS.websiteConfig).doc('draft').set(draftPayload)
+      ),
+      withFirestoreContext('set', `${COLLECTIONS.serverMeta}/stateMeta`, () =>
+        db.collection(COLLECTIONS.serverMeta).doc('stateMeta').set({ updatedAt: nowIso })
+      ),
     ]);
     return {
       websiteDraft: draftPayload,
@@ -819,17 +880,23 @@ export function createFirestoreStorePersistence(db: Firestore) {
     websiteDraft: Record<string, unknown> | null;
     websitePublished: Record<string, unknown> | null;
   }> {
-    const publishedDoc = await db.collection(COLLECTIONS.websiteConfig).doc('published').get();
+    const publishedDoc = await getDocTracked(COLLECTIONS.websiteConfig, 'published');
     const nowIso = new Date().toISOString();
     if (publishedDoc.exists) {
       const published = publishedDoc.data() as Record<string, unknown>;
       await Promise.all([
-        db.collection(COLLECTIONS.websiteConfig).doc('draft').set(stripUndefinedDeep(published)),
-        db.collection(COLLECTIONS.serverMeta).doc('stateMeta').set({ updatedAt: nowIso }),
+        withFirestoreContext('set', `${COLLECTIONS.websiteConfig}/draft`, () =>
+          db.collection(COLLECTIONS.websiteConfig).doc('draft').set(stripUndefinedDeep(published))
+        ),
+        withFirestoreContext('set', `${COLLECTIONS.serverMeta}/stateMeta`, () =>
+          db.collection(COLLECTIONS.serverMeta).doc('stateMeta').set({ updatedAt: nowIso })
+        ),
       ]);
       return { websiteDraft: published, websitePublished: published };
     }
-    await db.collection(COLLECTIONS.websiteConfig).doc('draft').delete();
+    await withFirestoreContext('delete', `${COLLECTIONS.websiteConfig}/draft`, () =>
+      db.collection(COLLECTIONS.websiteConfig).doc('draft').delete()
+    );
     return { websiteDraft: null, websitePublished: null };
   }
 
@@ -841,14 +908,20 @@ export function createFirestoreStorePersistence(db: Firestore) {
   ): Promise<void> {
     const targetId = String(item[idField] || '').trim();
     if (!targetId) return;
-    const ref = db.collection(COLLECTIONS[key]).doc(safeDocId(targetId));
+    const docId = safeDocId(targetId);
+    const colName = COLLECTIONS[key];
+    const ref = db.collection(colName).doc(docId);
     const clean = stripUndefinedDeep(item);
     await Promise.all([
-      replace ? ref.set(clean) : ref.set(clean, { merge: true }),
-      db
-        .collection(COLLECTIONS.serverMeta)
-        .doc('stateMeta')
-        .set({ updatedAt: new Date().toISOString() }, { merge: true }),
+      withFirestoreContext('set', `${colName}/${docId}`, () =>
+        replace ? ref.set(clean) : ref.set(clean, { merge: true })
+      ),
+      withFirestoreContext('set', `${COLLECTIONS.serverMeta}/stateMeta`, () =>
+        db
+          .collection(COLLECTIONS.serverMeta)
+          .doc('stateMeta')
+          .set({ updatedAt: new Date().toISOString() }, { merge: true })
+      ),
     ]);
   }
 
@@ -858,12 +931,18 @@ export function createFirestoreStorePersistence(db: Firestore) {
   ): Promise<void> {
     const targetId = String(id || '').trim();
     if (!targetId) return;
+    const docId = safeDocId(targetId);
+    const colName = COLLECTIONS[key];
     await Promise.all([
-      db.collection(COLLECTIONS[key]).doc(safeDocId(targetId)).delete(),
-      db
-        .collection(COLLECTIONS.serverMeta)
-        .doc('stateMeta')
-        .set({ updatedAt: new Date().toISOString() }, { merge: true }),
+      withFirestoreContext('delete', `${colName}/${docId}`, () =>
+        db.collection(colName).doc(docId).delete()
+      ),
+      withFirestoreContext('set', `${COLLECTIONS.serverMeta}/stateMeta`, () =>
+        db
+          .collection(COLLECTIONS.serverMeta)
+          .doc('stateMeta')
+          .set({ updatedAt: new Date().toISOString() }, { merge: true })
+      ),
     ]);
   }
 
@@ -893,7 +972,7 @@ export function createFirestoreStorePersistence(db: Firestore) {
   }
 
   async function getRecentPublicPurchases(limit = 8): Promise<RecentPurchasePublicItem[]> {
-    const ordersSnap = await db.collection(COLLECTIONS.orders).limit(200).get();
+    const ordersSnap = await listColTracked(COLLECTIONS.orders, 200);
     return extractRecentPublicPurchasesFromOrders(
       mapDocs<Record<string, unknown>>(ordersSnap),
       limit
@@ -916,19 +995,19 @@ export function createFirestoreStorePersistence(db: Firestore) {
       ordersSnap,
       stateMetaDoc,
     ] = await Promise.all([
-      db.collection(COLLECTIONS.siteConfig).doc('main').get(),
-      db.collection(COLLECTIONS.websiteConfig).doc('published').get(),
-      db.collection(COLLECTIONS.categories).limit(200).get(),
-      db.collection(COLLECTIONS.products).limit(500).get(),
-      db.collection(COLLECTIONS.paymentMethods).limit(100).get(),
-      db.collection(COLLECTIONS.staff).limit(200).get(),
-      db.collection(COLLECTIONS.wikiArticles).limit(300).get(),
-      db.collection(COLLECTIONS.rules).limit(300).get(),
-      db.collection(COLLECTIONS.announcements).limit(200).get(),
-      db.collection(COLLECTIONS.serverEvents).limit(200).get(),
-      db.collection(COLLECTIONS.storeSettings).doc('main').get(),
-      db.collection(COLLECTIONS.orders).limit(200).get(),
-      db.collection(COLLECTIONS.serverMeta).doc('stateMeta').get(),
+      getDocTracked(COLLECTIONS.siteConfig, 'main'),
+      getDocTracked(COLLECTIONS.websiteConfig, 'published'),
+      listColTracked(COLLECTIONS.categories, 200),
+      listColTracked(COLLECTIONS.products, 500),
+      listColTracked(COLLECTIONS.paymentMethods, 100),
+      listColTracked(COLLECTIONS.staff, 200),
+      listColTracked(COLLECTIONS.wikiArticles, 300),
+      listColTracked(COLLECTIONS.rules, 300),
+      listColTracked(COLLECTIONS.announcements, 200),
+      listColTracked(COLLECTIONS.serverEvents, 200),
+      getDocTracked(COLLECTIONS.storeSettings, 'main'),
+      listColTracked(COLLECTIONS.orders, 200),
+      getDocTracked(COLLECTIONS.serverMeta, 'stateMeta'),
     ]);
 
     const rawPaymentMethods = paymentMethodsSnap.empty

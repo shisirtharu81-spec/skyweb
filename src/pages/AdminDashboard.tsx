@@ -163,10 +163,7 @@ export function AdminDashboard() {
   };
 
   const handleAdminLogout = async () => {
-    await Promise.all([
-      serverAdmin ? logoutAdmin() : Promise.resolve(),
-      user ? logout() : Promise.resolve(),
-    ]);
+    await logout();
     showToast({ tone: 'info', title: 'Signed out of Admin Panel' });
     navigate('/admin/login', { replace: true });
   };

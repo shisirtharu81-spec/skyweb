@@ -2,12 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type express from 'express';
 import {
-  createRbacMiddleware,
+  createFirebaseAuthMiddleware,
   isTrustedSameOrigin,
-  type RbacRequest,
-  type VerifiedAuthIdentity,
-} from './supabaseAuth.ts';
-import type { SafeAdminUser } from './adminAuth.ts';
+  type AuthenticatedRequest,
+} from './firebaseAuth.ts';
 
 function mockRes() {
   let statusCode = 200;
@@ -33,112 +31,111 @@ function mockRes() {
   };
 }
 
-function mockReq(overrides: Partial<express.Request> = {}): RbacRequest {
+function mockReq(overrides: Partial<express.Request> = {}): AuthenticatedRequest {
   return {
     method: 'GET',
     headers: {},
     ...overrides,
-  } as RbacRequest;
+  } as AuthenticatedRequest;
 }
 
-const NORMAL_USER: VerifiedAuthIdentity = {
-  uid: 'user_123',
-  email: 'player@example.com',
-  emailVerified: true,
-  displayName: 'Player One',
-  photoURL: '',
-  isAuthorizedAdmin: false,
-};
-
-const ADMIN_SUPABASE_USER: VerifiedAuthIdentity = {
-  uid: 'admin_999',
-  email: 'shisirtharu16@gmail.com',
-  emailVerified: true,
-  displayName: 'Admin',
-  photoURL: '',
-  isAuthorizedAdmin: true,
-};
-
-const SESSION_ADMIN: SafeAdminUser = {
-  id: 'adm_1',
-  email: 'admin@volexmc.net',
-  username: 'admin',
-  role: 'admin',
-  mustChangePassword: false,
-};
-
-test('RBAC: requireAuthUser rejects missing token with 401', async () => {
-  const { requireAuthUser } = createRbacMiddleware({
-    resolveSessionAdmin: () => ({ admin: null, fromCookie: false }),
-    verifyAccessToken: async () => null,
+test('Firebase RBAC: requireFirebaseAuth rejects missing Bearer token with 401', async () => {
+  const { requireFirebaseAuth } = createFirebaseAuthMiddleware({
+    verifyIdToken: async () => {
+      throw new Error('should not be called');
+    },
+    getUserRole: async () => 'user',
   });
   const req = mockReq();
   const r = mockRes();
   let nextCalled = false;
 
-  await requireAuthUser(req, r.res, () => {
+  await requireFirebaseAuth(req, r.res, () => {
     nextCalled = true;
   });
 
   assert.equal(nextCalled, false);
   assert.equal(r.status, 401);
+  assert.equal(r.body?.code, 'auth/missing-token');
 });
 
-test('RBAC: requireAuthUser rejects invalid token with 401', async () => {
-  const { requireAuthUser } = createRbacMiddleware({
-    resolveSessionAdmin: () => ({ admin: null, fromCookie: false }),
-    verifyAccessToken: async () => null,
+test('Firebase RBAC: requireFirebaseAuth rejects invalid token with 401 and real code', async () => {
+  const { requireFirebaseAuth } = createFirebaseAuthMiddleware({
+    verifyIdToken: async () => {
+      const err = new Error('Firebase ID token has expired.') as Error & { code?: string };
+      err.code = 'auth/id-token-expired';
+      throw err;
+    },
+    getUserRole: async () => 'user',
   });
-  const req = mockReq({ headers: { authorization: 'Bearer bad.jwt.token' } });
+  const req = mockReq({ headers: { authorization: 'Bearer expired.jwt.token' } });
   const r = mockRes();
   let nextCalled = false;
 
-  await requireAuthUser(req, r.res, () => {
+  await requireFirebaseAuth(req, r.res, () => {
     nextCalled = true;
   });
 
   assert.equal(nextCalled, false);
   assert.equal(r.status, 401);
+  assert.equal(r.body?.code, 'auth/id-token-expired');
 });
 
-test('RBAC: requireAuthUser attaches verified Supabase user identity', async () => {
-  const { requireAuthUser } = createRbacMiddleware({
-    resolveSessionAdmin: () => ({ admin: null, fromCookie: false }),
-    verifyAccessToken: async (tok) => (tok === 'valid-player' ? NORMAL_USER : null),
+test('Firebase RBAC: requireFirebaseAuth attaches { uid, email, role } defaulting to user', async () => {
+  const { requireFirebaseAuth } = createFirebaseAuthMiddleware({
+    verifyIdToken: async () => ({
+      uid: 'player_123',
+      email: 'player@example.com',
+      email_verified: true,
+      name: 'Player One',
+    }),
+    getUserRole: async () => 'user',
   });
   const req = mockReq({ headers: { authorization: 'Bearer valid-player' } });
   const r = mockRes();
   let nextCalled = false;
 
-  await requireAuthUser(req, r.res, () => {
+  await requireFirebaseAuth(req, r.res, () => {
     nextCalled = true;
   });
 
   assert.equal(nextCalled, true);
-  assert.equal(req.authUser?.uid, 'user_123');
+  assert.equal(req.user?.uid, 'player_123');
+  assert.equal(req.user?.email, 'player@example.com');
+  assert.equal(req.user?.role, 'user');
 });
 
-test('RBAC: requireAdminAuth rejects unauthenticated request with 401', async () => {
-  const { requireAdminAuth } = createRbacMiddleware({
-    resolveSessionAdmin: () => ({ admin: null, fromCookie: false }),
-    verifyAccessToken: async () => null,
+test('Firebase RBAC: requireAdmin rejects unauthenticated request with 401', async () => {
+  const { requireAdmin } = createFirebaseAuthMiddleware({
+    verifyIdToken: async () => {
+      throw new Error('no token');
+    },
+    getUserRole: async () => 'user',
   });
   const req = mockReq({ method: 'GET' });
   const r = mockRes();
   let nextCalled = false;
 
-  await requireAdminAuth(req, r.res, () => {
-    nextCalled = true;
+  await new Promise<void>((resolve) => {
+    requireAdmin(req, r.res, () => {
+      nextCalled = true;
+      resolve();
+    });
+    setTimeout(resolve, 10);
   });
 
   assert.equal(nextCalled, false);
   assert.equal(r.status, 401);
 });
 
-test('RBAC: requireAdminAuth rejects normal signed-in USER with 403 Forbidden', async () => {
-  const { requireAdminAuth } = createRbacMiddleware({
-    resolveSessionAdmin: () => ({ admin: null, fromCookie: false }),
-    verifyAccessToken: async () => NORMAL_USER,
+test('Firebase RBAC: requireAdmin rejects non-admin user with 403 Forbidden', async () => {
+  const { requireAdmin } = createFirebaseAuthMiddleware({
+    verifyIdToken: async () => ({
+      uid: 'player_123',
+      email: 'player@example.com',
+      email_verified: true,
+    }),
+    getUserRole: async () => 'user',
   });
   const req = mockReq({
     method: 'PATCH',
@@ -147,18 +144,28 @@ test('RBAC: requireAdminAuth rejects normal signed-in USER with 403 Forbidden', 
   const r = mockRes();
   let nextCalled = false;
 
-  await requireAdminAuth(req, r.res, () => {
-    nextCalled = true;
+  await new Promise<void>((resolve) => {
+    requireAdmin(req, r.res, () => {
+      nextCalled = true;
+      resolve();
+    });
+    setTimeout(resolve, 10);
   });
 
   assert.equal(nextCalled, false);
   assert.equal(r.status, 403);
+  assert.equal(r.body?.code, 'auth/admin-required');
 });
 
-test('RBAC: requireAdminAuth allows verified Supabase ADMIN token', async () => {
-  const { requireAdminAuth } = createRbacMiddleware({
-    resolveSessionAdmin: () => ({ admin: null, fromCookie: false }),
-    verifyAccessToken: async () => ADMIN_SUPABASE_USER,
+test('Firebase RBAC: requireAdmin allows Firestore users/{uid} role === admin', async () => {
+  const { requireAdmin } = createFirebaseAuthMiddleware({
+    verifyIdToken: async () => ({
+      uid: 'admin_999',
+      email: 'admin@example.com',
+      email_verified: true,
+      name: 'Owner',
+    }),
+    getUserRole: async (uid) => (uid === 'admin_999' ? 'admin' : 'user'),
   });
   const req = mockReq({
     method: 'GET',
@@ -167,62 +174,20 @@ test('RBAC: requireAdminAuth allows verified Supabase ADMIN token', async () => 
   const r = mockRes();
   let nextCalled = false;
 
-  await requireAdminAuth(req, r.res, () => {
-    nextCalled = true;
+  await new Promise<void>((resolve) => {
+    requireAdmin(req, r.res, () => {
+      nextCalled = true;
+      resolve();
+    });
+    setTimeout(resolve, 10);
   });
 
   assert.equal(nextCalled, true);
-  assert.equal(req.adminUser?.role, 'admin');
-  assert.equal(req.adminUser?.email, 'shisirtharu16@gmail.com');
+  assert.equal(req.user?.uid, 'admin_999');
+  assert.equal(req.user?.role, 'admin');
 });
 
-test('RBAC: requireAdminAuth blocks cross-origin cookie mutation with 403', async () => {
-  const { requireAdminAuth } = createRbacMiddleware({
-    resolveSessionAdmin: () => ({ admin: SESSION_ADMIN, fromCookie: true }),
-    verifyAccessToken: async () => null,
-  });
-  const req = mockReq({
-    method: 'POST',
-    headers: {
-      host: 'play.volex.indevs.in',
-      origin: 'https://evil.example.com',
-    },
-  });
-  const r = mockRes();
-  let nextCalled = false;
-
-  await requireAdminAuth(req, r.res, () => {
-    nextCalled = true;
-  });
-
-  assert.equal(nextCalled, false);
-  assert.equal(r.status, 403);
-});
-
-test('RBAC: requireAdminAuth allows same-origin cookie mutation', async () => {
-  const { requireAdminAuth } = createRbacMiddleware({
-    resolveSessionAdmin: () => ({ admin: SESSION_ADMIN, fromCookie: true }),
-    verifyAccessToken: async () => null,
-  });
-  const req = mockReq({
-    method: 'POST',
-    headers: {
-      host: 'localhost:3000',
-      origin: 'http://localhost:3000',
-    },
-  });
-  const r = mockRes();
-  let nextCalled = false;
-
-  await requireAdminAuth(req, r.res, () => {
-    nextCalled = true;
-  });
-
-  assert.equal(nextCalled, true);
-  assert.equal(req.adminUser?.id, 'adm_1');
-});
-
-test('CSRF helper: isTrustedSameOrigin validates forwarded hosts and rejects malformed origins', () => {
+test('Origin helper: isTrustedSameOrigin validates forwarded hosts and rejects malformed origins', () => {
   assert.equal(
     isTrustedSameOrigin(
       mockReq({

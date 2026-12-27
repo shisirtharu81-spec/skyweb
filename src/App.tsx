@@ -22,7 +22,6 @@ import { StaffPage } from './pages/StaffPage';
 import { RulesPage } from './pages/RulesPage';
 import { SupportPage } from './pages/SupportPage';
 import { AuthPage } from './pages/AuthPages';
-import { AuthCallbackPage } from './pages/AuthCallbackPage';
 import { DashboardPage, OrderHistoryPage } from './pages/AccountPages';
 import { AdminLoginPage } from './pages/AdminLoginPage';
 import { AdminDashboard } from './pages/AdminDashboard';
@@ -70,16 +69,6 @@ function AnimatedRouteShell() {
         <Route
           path="/register"
           element={<AuthPage mode="register" />}
-        />
-
-        <Route
-          path="/auth/callback"
-          element={<AuthCallbackPage />}
-        />
-
-        <Route
-          path="/auth/callback/"
-          element={<AuthCallbackPage />}
         />
 
         {/* Protected account pages */}

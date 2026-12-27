@@ -9,6 +9,7 @@ import type {
   ProductItem,
 } from '../src/types/store.ts';
 import { buildDeliveryCommands } from '../src/utils/storeLogic.ts';
+import { withFirestoreContext } from './firebaseAdmin.ts';
 
 export interface ServerIntegrationSecrets {
   pluginApiKey: string;
@@ -223,11 +224,34 @@ export function createSecretsManager(dataDir?: string) {
   };
 }
 
+export interface OptionalIntegrationEnvStatus {
+  esewaConfigured: boolean;
+  pluginKeyConfigured: boolean;
+  pairingCodeConfigured: boolean;
+  anyConfigured: boolean;
+}
+
+export function getOptionalIntegrationEnvStatus(): OptionalIntegrationEnvStatus {
+  const esewaConfigured = Boolean(
+    (process.env.ESEWA_MERCHANT_CODE || '').trim() &&
+      (process.env.ESEWA_SECRET_KEY || '').trim()
+  );
+  const pluginKeyConfigured = Boolean((process.env.MINECRAFT_PLUGIN_API_KEY || '').trim());
+  const pairingCodeConfigured = Boolean((process.env.PAIRING_CODE || '').trim());
+  return {
+    esewaConfigured,
+    pluginKeyConfigured,
+    pairingCodeConfigured,
+    anyConfigured: esewaConfigured || pluginKeyConfigured || pairingCodeConfigured,
+  };
+}
+
 /**
  * Firestore-backed secrets manager eliminating `.data/server-secrets.json`.
  * Environment variables always take precedence over stored values.
  */
 export function createFirestoreSecretsManager(db: import('firebase-admin/firestore').Firestore) {
+  const secretsPath = 'serverMeta/secrets';
   const docRef = db.collection('serverMeta').doc('secrets');
 
   function buildFromEnvAndStored(parsed: Partial<ServerIntegrationSecrets>): {
@@ -275,7 +299,7 @@ export function createFirestoreSecretsManager(db: import('firebase-admin/firesto
   }
 
   async function readSecrets(): Promise<ServerIntegrationSecrets> {
-    const snap = await docRef.get();
+    const snap = await withFirestoreContext('get', secretsPath, () => docRef.get());
     const parsed = snap.exists ? (snap.data() as Partial<ServerIntegrationSecrets>) : {};
     const { secrets, needsPersist } = buildFromEnvAndStored(parsed);
     if (!snap.exists || needsPersist) {
@@ -291,7 +315,7 @@ export function createFirestoreSecretsManager(db: import('firebase-admin/firesto
       ...next,
       updatedAt: new Date().toISOString(),
     };
-    await docRef.set(payload);
+    await withFirestoreContext('set', secretsPath, () => docRef.set(payload));
     return payload;
   }
 

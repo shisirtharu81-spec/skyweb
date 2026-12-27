@@ -3,12 +3,9 @@ import {
   Activity,
   Check,
   Copy,
-  Eye,
-  EyeOff,
   KeyRound,
   RefreshCw,
   Server,
-  ShieldCheck,
 } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { useToast } from '../ToastProvider';
@@ -28,7 +25,6 @@ export function AdminSecurityTab({
     refreshServerStatus,
     serverAdmin,
     user,
-    changeAdminPassword,
     activityLogs,
     refreshActivityLogs,
   } = useStore();
@@ -36,14 +32,6 @@ export function AdminSecurityTab({
 
   const [configDraft, setConfigDraft] = useState<SiteConfig>(siteConfig);
   const [copiedIp, setCopiedIp] = useState(false);
-
-  // Admin password change
-  const [currentPassword, setCurrentPassword] = useState('');
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [showPw, setShowPw] = useState(false);
-  const [pwError, setPwError] = useState('');
-  const [pwSubmitting, setPwSubmitting] = useState(false);
   const [logSearch, setLogSearch] = useState('');
 
   useEffect(() => {
@@ -64,39 +52,6 @@ export function AdminSecurityTab({
       setTimeout(() => setCopiedIp(false), 1600);
     } catch {
       // ignore clipboard errors
-    }
-  };
-
-  const handlePasswordSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPwError('');
-    if (newPassword.length < 8) {
-      setPwError('New password must be at least 8 characters.');
-      return;
-    }
-    if (newPassword !== confirmPassword) {
-      setPwError('New password and confirmation do not match.');
-      return;
-    }
-    setPwSubmitting(true);
-    try {
-      const res = await changeAdminPassword({ currentPassword, newPassword });
-      if (!res.ok) {
-        setPwError(res.error || 'Failed to update password.');
-        return;
-      }
-      setCurrentPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-      void refreshActivityLogs();
-      onStatus('Administrator password updated and active session rotated.');
-      showToast({
-        tone: 'success',
-        title: 'Password updated',
-        description: 'Active session rotated cleanly.',
-      });
-    } finally {
-      setPwSubmitting(false);
     }
   };
 
@@ -245,80 +200,14 @@ export function AdminSecurityTab({
           </div>
         </div>
 
-        {serverAdmin ? (
-          <form onSubmit={handlePasswordSubmit} className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <div className="relative">
-              <label htmlFor="sec-cur-pw" className="block text-[11px] text-slate-300 mb-1">
-                Current Password
-              </label>
-              <input
-                id="sec-cur-pw"
-                type={showPw ? 'text' : 'password'}
-                required
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#070918] border border-white/15 text-xs text-white pr-8"
-              />
-              <button
-                type="button"
-                onClick={() => setShowPw((v) => !v)}
-                aria-label={showPw ? 'Hide passwords' : 'Show passwords'}
-                className="absolute right-2.5 top-[30px] text-slate-400 hover:text-white cursor-pointer"
-              >
-                {showPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-              </button>
-            </div>
-            <div>
-              <label htmlFor="sec-new-pw" className="block text-[11px] text-slate-300 mb-1">
-                New Password (min 8 chars)
-              </label>
-              <input
-                id="sec-new-pw"
-                type={showPw ? 'text' : 'password'}
-                required
-                minLength={8}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#070918] border border-white/15 text-xs text-white"
-              />
-            </div>
-            <div>
-              <label htmlFor="sec-conf-pw" className="block text-[11px] text-slate-300 mb-1">
-                Confirm New Password
-              </label>
-              <input
-                id="sec-conf-pw"
-                type={showPw ? 'text' : 'password'}
-                required
-                minLength={8}
-                value={confirmPassword}
-                onChange={(e) => setConfirmPassword(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg bg-[#070918] border border-white/15 text-xs text-white"
-              />
-            </div>
-
-            {pwError && (
-              <div className="md:col-span-3 p-2.5 rounded-lg bg-rose-500/15 border border-rose-500/35 text-xs text-rose-200">
-                {pwError}
-              </div>
-            )}
-
-            <div className="md:col-span-3">
-              <button
-                type="submit"
-                disabled={pwSubmitting}
-                className="volex-glow-btn px-5 py-2 rounded-xl text-xs font-bold text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{pwSubmitting ? 'Rotating Password...' : 'Update Admin Password'}</span>
-              </button>
-            </div>
-          </form>
-        ) : (
-          <p className="text-xs text-slate-400">
-            Signed in via Google Firebase Admin. Local credential rotation applies when signed in with Admin Login credentials.
+        <div className="p-4 rounded-xl bg-[#070918] border border-white/10 text-xs text-slate-300 space-y-1.5">
+          <p className="font-semibold text-white">Managed by Firebase Authentication &amp; Firestore</p>
+          <p className="leading-relaxed text-slate-400">
+            Admin sign-in uses Firebase Auth (<code className="text-violet-300 font-mono-nums">signInWithEmailAndPassword</code>) and verified Bearer ID tokens. Manage passwords in the Firebase Console and control admin access by setting{' '}
+            <code className="text-violet-300 font-mono-nums">role: &quot;admin&quot;</code> on{' '}
+            <code className="text-violet-300 font-mono-nums">users/&#123;uid&#125;</code>.
           </p>
-        )}
+        </div>
       </section>
 
       <section className="volex-panel rounded-2xl p-5 space-y-4">
